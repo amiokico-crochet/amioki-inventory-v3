@@ -114,7 +114,7 @@ export default {
       if (action === "getContracts") {
         return json(role.isMaster
           ? { ok: true, contracts: await getAllContracts(env) }
-          : { ok: true, contract: await getMyActiveContract(env, who) });
+          : { ok: true, contracts: await getMyActiveContracts(env, who) });
       }
 
       // ── EDIT actions (ami + master) ──
@@ -1389,9 +1389,11 @@ async function saveContract(env, params, ctx) {
   if (!crocheter) return { ok: false, error: "crocheter required" };
   let items;
   try { items = JSON.parse(itemsJson); } catch { return { ok: false, error: "Invalid items JSON" }; }
-  await env.DB.prepare(
-    "UPDATE contracts SET status = 'completed' WHERE crocheter = ? AND status = 'active'"
-  ).bind(crocheter).run();
+  // Note: previously this auto-completed any existing active contract for the
+  // crocheter before inserting the new one. Removed so a crocheter can carry
+  // multiple ongoing (active) contracts at once — parsing a new one no longer
+  // replaces/completes prior ones. Use completeContract/archiveContract to
+  // retire a contract explicitly.
   const result = await env.DB.prepare(
     `INSERT INTO contracts (crocheter, crocheter_name, total_items, total_value, due_date, margin_of_error, hourly_rate)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -1428,21 +1430,27 @@ async function getAllContracts(env) {
   return contracts;
 }
 
-async function getMyActiveContract(env, who) {
+async function getMyActiveContracts(env, who) {
   const role = ROLES[who];
   const crocheter = role?.filter || who;
-  const contract = await env.DB.prepare(
-    "SELECT * FROM contracts WHERE crocheter = ? AND status = 'active' ORDER BY uploaded_at DESC LIMIT 1"
-  ).bind(who).first() ||
-  await env.DB.prepare(
-    "SELECT * FROM contracts WHERE crocheter_name = ? AND status = 'active' ORDER BY uploaded_at DESC LIMIT 1"
-  ).bind(crocheter).first();
-  if (!contract) return null;
-  const { results: items } = await env.DB.prepare(
-    "SELECT * FROM contract_items WHERE contract_id = ? ORDER BY item_name"
-  ).bind(contract.id).all();
-  contract.items = items;
-  return contract;
+  const { results: byRole } = await env.DB.prepare(
+    "SELECT * FROM contracts WHERE crocheter = ? AND status = 'active' ORDER BY uploaded_at DESC"
+  ).bind(who).all();
+  const { results: byName } = await env.DB.prepare(
+    "SELECT * FROM contracts WHERE crocheter_name = ? AND status = 'active' ORDER BY uploaded_at DESC"
+  ).bind(crocheter).all();
+  const merged = new Map();
+  [...byRole, ...byName].forEach(c => merged.set(c.id, c));
+  const contracts = [...merged.values()].sort(
+    (a, b) => new Date(b.uploaded_at) - new Date(a.uploaded_at)
+  );
+  for (const contract of contracts) {
+    const { results: items } = await env.DB.prepare(
+      "SELECT * FROM contract_items WHERE contract_id = ? ORDER BY item_name"
+    ).bind(contract.id).all();
+    contract.items = items;
+  }
+  return contracts;
 }
 
 async function updateContractItem(env, params) {
@@ -1474,16 +1482,30 @@ async function logProduction(env, params, who, ctx) {
   try { items = JSON.parse(itemsJson); } catch { return { ok: false, error: "Invalid items JSON" }; }
   if (!items.length) return { ok: false, error: "No items provided" };
 
-  const contract = await env.DB.prepare(
-    "SELECT * FROM contracts WHERE (crocheter = ? OR crocheter_name = ?) AND status = 'active' LIMIT 1"
-  ).bind(crocheter, crochetersName).first();
+  const { results: activeContracts } = await env.DB.prepare(
+    "SELECT * FROM contracts WHERE (crocheter = ? OR crocheter_name = ?) AND status = 'active' ORDER BY uploaded_at ASC"
+  ).bind(crocheter, crochetersName).all();
 
   let contractItems = [];
-  if (contract) {
+  for (const c of activeContracts) {
     const { results } = await env.DB.prepare(
       "SELECT * FROM contract_items WHERE contract_id = ?"
-    ).bind(contract.id).all();
-    contractItems = results;
+    ).bind(c.id).all();
+    contractItems.push(...results);
+  }
+
+  // Find the best contract_item match for a logged item name across ALL
+  // active contracts. Prefers a match that still has remaining qty needed
+  // (so a completed contract's item doesn't get credited over an open one);
+  // falls back to any name match if nothing has remaining need.
+  function findContractItem(itemName) {
+    const lname = itemName.toLowerCase();
+    const matches = contractItems.filter(ci =>
+      ci.item_name.toLowerCase().includes(lname) || lname.includes(ci.item_name.toLowerCase())
+    );
+    if (!matches.length) return null;
+    const withRemaining = matches.find(ci => (ci.qty_needed - ci.qty_delivered) > 0);
+    return withRemaining || matches[0];
   }
 
   let payEstimated = 0;
@@ -1521,16 +1543,10 @@ async function logProduction(env, params, who, ctx) {
         if (bestRate) rate = bestRate;
       }
     }
-    const contractRate = contractItems.find(ci =>
-      ci.item_name.toLowerCase().includes(item.item_name.toLowerCase()) ||
-      item.item_name.toLowerCase().includes(ci.item_name.toLowerCase())
-    )?.piece_rate || 0;
+    const contractItem = findContractItem(item.item_name);
+    const contractRate = contractItem?.piece_rate || 0;
     const pieceRate = rate?.total_rate || contractRate || 0;
     payEstimated += pieceRate * qty;
-    const contractItem = contractItems.find(ci =>
-      ci.item_name.toLowerCase().includes(item.item_name.toLowerCase()) ||
-      item.item_name.toLowerCase().includes(ci.item_name.toLowerCase())
-    );
     enrichedItems.push({
       item_name:        item.item_name,
       qty_logged:       qty,
@@ -1545,7 +1561,7 @@ async function logProduction(env, params, who, ctx) {
   const logResult = await env.DB.prepare(
     `INSERT INTO production_logs (crocheter, crocheter_name, contract_id, notes, pay_estimated, status)
      VALUES (?, ?, ?, ?, ?, 'pending')`
-  ).bind(crocheter, crochetersName, contract?.id || null, notes, payEstimated).run();
+  ).bind(crocheter, crochetersName, activeContracts[0]?.id || null, notes, payEstimated).run();
   const logId = logResult.meta.last_row_id;
 
   for (const item of enrichedItems) {
