@@ -122,6 +122,9 @@ input,select,textarea{font-family:inherit;font-size:15px}
 
 /* ITEM GROUPS (variants rolled up under one name, e.g. Jellyfish) */
 .group-card{cursor:pointer;user-select:none}
+.item-card.pile{border-left:5px solid #FFB36B;background:#FFF8EE}
+.gallery-card.pile{border-top:4px solid #FFB36B;background:#FFF8EE}
+.act-btn.sort{width:auto;padding:0 10px;background:#FFE3BF;color:#8B5A14;border-color:#FFC98A;font-size:12px}
 .group-children{display:flex;flex-direction:column;gap:7px;margin:-2px 0 4px 16px;padding-left:10px;border-left:3px solid var(--pink-200)}
 .group-children .item-card{padding:10px 12px;border-radius:13px}
 .gallery-card.variant{background:var(--pink-50);border-color:var(--pink-200)}
@@ -702,6 +705,23 @@ input,select,textarea{font-family:inherit;font-size:15px}
   </div>
 </div>
 
+<!-- SORT UNSORTED MODAL -->
+<div class="modal-back" id="sortModal">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <h2 class="modal-title">Sort Unsorted 🎨</h2>
+    <p style="text-align:center;color:var(--mid);font-size:13px;margin-bottom:14px"><strong id="sortInfo"></strong></p>
+    <input type="hidden" id="sortId">
+    <div class="field"><label>How many to sort</label><input type="number" id="sortQty" min="1" value="1"></div>
+    <div class="field"><label>Which color?</label><select id="sortTarget"></select></div>
+    <div class="field" id="sortNewWrap" style="display:none"><label>New color name</label><input type="text" id="sortNewColor" placeholder="e.g. Teal" autocomplete="off"></div>
+    <div class="modal-btns">
+      <button class="btn btn-ghost" id="sortCancel">Cancel</button>
+      <button class="btn btn-primary" id="sortSave">Move to color ✿</button>
+    </div>
+  </div>
+</div>
+
 <!-- RESOLVE MODAL -->
 <div class="modal-back" id="resolveModal">
   <div class="modal">
@@ -1240,7 +1260,8 @@ function renderItems() {
     if (currentSearch && !groupHit && !i.name.toLowerCase().includes(currentSearch)) return false;
     return currentFilter === "all" || stockStatus(i) === currentFilter;
   };
-  const byStatusThenName = (a, b) => (STATUS_RANK[stockStatus(a)] - STATUS_RANK[stockStatus(b)]) || a.name.localeCompare(b.name);
+  const byStatusThenName = (a, b) => ((b.is_unsorted || 0) - (a.is_unsorted || 0)) ||   // unsorted pile first
+    (STATUS_RANK[stockStatus(a)] - STATUS_RANK[stockStatus(b)]) || a.name.localeCompare(b.name);
 
   const entries = [];
   scoped.forEach(i => {
@@ -1257,6 +1278,7 @@ function renderItems() {
   if (!entries.length) { list.innerHTML = '<div class="empty">No items match ✿</div>'; return; }
 
   const itemCardHtml = i => {
+    if (i.is_unsorted) return pileCardHtml(i);
     const st = stockStatus(i);
     const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
     return `<div class="item-card ${st}" data-id="${i.id}">
@@ -1280,7 +1302,26 @@ function renderItems() {
       </div>`;
   };
 
+  const pileCardHtml = i => `<div class="item-card pile" data-pile="${i.id}">
+        <div class="item-info">
+          <div class="item-name">⏳ Unsorted</div>
+          <div class="item-meta"><span>needs a color</span>${i.crocheter && isMaster ? `<span>👤 ${esc(i.crocheter)}</span>` : ""}</div>
+        </div>
+        <div class="item-right">
+          <div class="item-qty">${i.on_hand}</div>
+          <div class="item-actions">${isMaster ? `<button class="act-btn sort" data-sort="${i.id}">🎨 Sort</button>` : ""}</div>
+        </div>
+      </div>`;
+
+  const pileGalleryHtml = i => `<div class="gallery-card pile variant" data-pile="${i.id}">
+        <div class="g-cat">needs a color</div>
+        <div class="g-name">⏳ Unsorted</div>
+        <div class="g-qty">${i.on_hand}</div>
+        <div class="g-actions">${isMaster ? `<button class="act-btn sort" data-sort="${i.id}">🎨 Sort</button>` : ""}</div>
+      </div>`;
+
   const galleryCardHtml = (i, isVariant) => {
+    if (i.is_unsorted) return pileGalleryHtml(i);
     const st = stockStatus(i);
     const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
     return `<div class="gallery-card ${st}${isVariant ? " variant" : ""}" data-id="${i.id}">
@@ -1299,18 +1340,21 @@ function renderItems() {
   const groupHeadHtml = (e, open) => {
     const g = e.group, members = g.members;
     const total = members.reduce((s, m) => s + m.on_hand, 0);
-    const outN = members.filter(m => stockStatus(m) === "out").length;
-    const lowN = members.filter(m => stockStatus(m) === "low").length;
+    const real = members.filter(m => !m.is_unsorted);
+    const unsortedQty = members.filter(m => m.is_unsorted).reduce((s, m) => s + m.on_hand, 0);
+    const outN = real.filter(m => stockStatus(m) === "out").length;
+    const lowN = real.filter(m => stockStatus(m) === "low").length;
     const qc = e.status === "out" ? "danger" : e.status === "low" ? "warn" : "";
     const toggle = `<button class="act-btn" data-gtoggle title="${open ? "Hide" : "Show"} variants">${open ? "▾" : "▸"}</button>`;
     const note = e.shown.length < members.length ? `showing ${e.shown.length} of ${members.length}` : "";
+    const unsortedNote = unsortedQty ? `⏳ ${unsortedQty} unsorted` : "";
     if (viewMode === "gallery") {
       return `<div class="gallery-card group-card ${e.status}" data-group="${esc(g.key)}">
         ${isMaster ? `<button class="act-btn edit edit-overlay" data-gedit="${esc(g.key)}" title="Edit group" style="width:24px;height:24px;font-size:11px">✎</button>` : ""}
-        <div class="g-cat">Group · ${members.length} variant${members.length === 1 ? "" : "s"}</div>
+        <div class="g-cat">Group · ${real.length} variant${real.length === 1 ? "" : "s"}</div>
         <div class="g-name">🗂️ ${esc(g.name)}</div>
         <div class="g-qty g-total ${qc}">${total}</div>
-        ${outN || lowN || note ? `<div style="font-size:10px;color:var(--soft)">${[outN ? outN + " out" : "", lowN ? lowN + " low" : "", note].filter(Boolean).join(" · ")}</div>` : ""}
+        ${outN || lowN || note || unsortedNote ? `<div style="font-size:10px;color:var(--soft)">${[unsortedNote, outN ? outN + " out" : "", lowN ? lowN + " low" : "", note].filter(Boolean).join(" · ")}</div>` : ""}
         <div class="g-actions">${toggle}</div>
       </div>`;
     }
@@ -1318,7 +1362,8 @@ function renderItems() {
         <div class="item-info">
           <div class="item-name">🗂️ ${esc(g.name)}</div>
           <div class="item-meta">
-            <span>${members.length} variant${members.length === 1 ? "" : "s"}</span>
+            <span>${real.length} variant${real.length === 1 ? "" : "s"}</span>
+            ${unsortedNote ? `<span style="color:#B8741A;font-weight:700">${unsortedNote}</span>` : ""}
             ${outN ? `<span style="color:#C24040">${outN} out</span>` : ""}
             ${lowN ? `<span style="color:#C67700">${lowN} low</span>` : ""}
             ${note ? `<span>${note}</span>` : ""}
@@ -1349,6 +1394,10 @@ function renderItems() {
       return groupHeadHtml(e, open) + (open ? `<div class="group-children">${e.shown.map(itemCardHtml).join("")}</div>` : "");
     }).join("");
   }
+
+  list.querySelectorAll("[data-sort]").forEach(b => {
+    b.addEventListener("click", e => { e.stopPropagation(); openSortModal(Number(b.dataset.sort)); });
+  });
 
   // Group headers: tap to show/hide the variants
   list.querySelectorAll("[data-group]").forEach(h => {
@@ -1413,10 +1462,12 @@ function refreshGroupNames() {
 // Group modal: name a group, check the variants that belong in it
 const gChecked = new Set();
 let gPrev = new Set();
+let gPiles = [];   // unsorted piles of the group being edited — they follow it when it is renamed
 
 function groupListItems() {
   const q = ($("gFind").value || $("gName").value).trim().toLowerCase();
   return allItems
+    .filter(i => !i.is_unsorted)
     .filter(i => !q || i.name.toLowerCase().includes(q) || groupKey(i.item_group) === q || gChecked.has(i.id))
     .sort((a, b) => (gChecked.has(b.id) - gChecked.has(a.id)) || a.name.localeCompare(b.name));
 }
@@ -1430,11 +1481,12 @@ function renderGroupList() {
     </label>`).join("") : '<div class="empty" style="padding:20px">No items match</div>';
 }
 function openGroupModal(key) {
-  gChecked.clear();
+  gChecked.clear(); gPiles = [];
   $("gName").value = ""; $("gFind").value = "";
   if (key) {
     const members = allItems.filter(i => groupKey(i.item_group) === key);
-    members.forEach(m => gChecked.add(m.id));
+    members.filter(m => !m.is_unsorted).forEach(m => gChecked.add(m.id));
+    gPiles = members.filter(m => m.is_unsorted).map(m => m.id);
     $("gName").value = members[0] ? members[0].item_group.trim() : "";
   }
   gPrev = new Set(gChecked);
@@ -1444,6 +1496,47 @@ function openGroupModal(key) {
   setTimeout(() => (key ? $("gFind") : $("gName")).focus(), 100);
 }
 function closeGroupModal() { $("groupModal").classList.remove("show"); }
+
+// ── Sort an unsorted pile into colors ──
+function colorLabel(i) {
+  const g = (i.item_group || "").trim();
+  let n = i.name;
+  if (g && n.toLowerCase().startsWith(g.toLowerCase())) n = n.slice(g.length);
+  n = n.replace(/[()\[\]]/g, " ").replace(/\s+/g, " ").trim();
+  return n || i.name;
+}
+const variantsOf = group => allItems.filter(i => !i.is_unsorted && groupKey(i.item_group) === groupKey(group))
+  .sort((a, b) => colorLabel(a).localeCompare(colorLabel(b)));
+
+function openSortModal(id) {
+  const pile = allItems.find(i => i.id === id); if (!pile) return;
+  $("sortId").value = id;
+  $("sortInfo").textContent = `${pile.on_hand} unsorted ${pile.item_group}`;
+  $("sortQty").value = pile.on_hand; $("sortQty").max = pile.on_hand;
+  $("sortTarget").innerHTML = '<option value="">— pick a color —</option>' +
+    variantsOf(pile.item_group).map(v => `<option value="${v.id}">${esc(colorLabel(v))} (have ${v.on_hand})</option>`).join("") +
+    '<option value="__new">➕ New color…</option>';
+  $("sortNewWrap").style.display = "none"; $("sortNewColor").value = "";
+  $("sortModal").classList.add("show");
+}
+$("sortTarget").addEventListener("change", e => {
+  $("sortNewWrap").style.display = e.target.value === "__new" ? "" : "none";
+  if (e.target.value === "__new") setTimeout(() => $("sortNewColor").focus(), 50);
+});
+$("sortCancel").addEventListener("click", () => $("sortModal").classList.remove("show"));
+$("sortModal").addEventListener("click", e => { if (e.target.id === "sortModal") $("sortModal").classList.remove("show"); });
+$("sortSave").addEventListener("click", async () => {
+  const id = $("sortId").value, t = $("sortTarget").value, qty = Number($("sortQty").value) || 0;
+  if (!t) return toast("Pick a color", "error");
+  if (t === "__new" && !$("sortNewColor").value.trim()) return toast("Type the new color's name", "error");
+  if (qty < 1) return toast("Enter how many", "error");
+  $("sortSave").disabled = true;
+  const r = await api("sortUnsorted", t === "__new" ? { id, qty, new_color: $("sortNewColor").value.trim() } : { id, qty, target_id: t });
+  $("sortSave").disabled = false;
+  if (!r.ok) return toast(r.error, "error");
+  toast(`Moved ${r.moved} to ${r.target} ✿`, "success");
+  $("sortModal").classList.remove("show"); loadAll();
+});
 
 $("groupBtn").addEventListener("click", () => openGroupModal(null));
 $("gCancel").addEventListener("click", closeGroupModal);
@@ -1464,7 +1557,7 @@ $("gSave").addEventListener("click", async () => {
   if (!gChecked.size) return toast("Check at least one item", "error");
   const dropped = [...gPrev].filter(id => !gChecked.has(id));   // unchecked members leave the group
   $("gSave").disabled = true;
-  const r = await api("setItemGroup", { ids: [...gChecked].join(","), group: name });
+  const r = await api("setItemGroup", { ids: [...gChecked, ...gPiles].join(","), group: name });
   if (r.ok && dropped.length) await api("setItemGroup", { ids: dropped.join(","), group: "" });
   $("gSave").disabled = false;
   if (!r.ok) return toast(r.error, "error");
@@ -1601,7 +1694,7 @@ async function handleResolve(data) {
   if (kind === "link") {
     const sel = $("rmItemSelect");
     sel.innerHTML = '<option value="">— pick an item —</option>' +
-      [...allItems].sort((a,b)=>a.name.localeCompare(b.name)).map(i =>
+      allItems.filter(i => !i.is_unsorted).sort((a,b)=>a.name.localeCompare(b.name)).map(i =>
         `<option value="${i.id}">${esc(i.name)} (${esc(i.crocheter)})</option>`).join("");
     $("rmName").textContent = name; $("rmQty").textContent = qty; $("rmId").value = id;
     $("resolveModal").classList.add("show");
@@ -2343,10 +2436,23 @@ async function loadBatches() {
       <div style="margin-top:12px">
         ${b.items?.map(i => {
           const dec = batchDecisions[b.id]?.[i.id] || {};
+          const gInfo = batchGroupInfo(i);
+          if (gInfo && dec.target === undefined) { dec.target = gInfo.defaultTarget; dec.group = gInfo.group; }
           return `<div class="batch-item-approve">
             <div style="flex:1">
               <div style="font-weight:600;font-size:14px">${esc(i.item_name)} ×${i.qty_logged}</div>
               <div style="font-size:11px;color:var(--soft)">${i.is_contract?"📋 Contract":"✨ Bonus"} · $${(i.piece_rate||0).toFixed(2)}/ea${i.color_notes?` · 🎨 ${esc(i.color_notes)}`:""}</div>
+              ${gInfo && dec.status!=="rejected" ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <span style="font-size:11px;color:var(--mid);font-weight:600">🎨 ${esc(gInfo.group)} color:</span>
+                <select style="padding:4px 8px;border:2px solid var(--pink-200);border-radius:8px;font-size:12px;max-width:190px"
+                  onchange="setBatchTarget(${b.id},${i.id},this.value)">
+                  ${gInfo.variants.map(v => `<option value="id:${v.id}" ${dec.target==="id:"+v.id?"selected":""}>${esc(colorLabel(v))} (have ${v.on_hand})</option>`).join("")}
+                  <option value="unsorted" ${dec.target==="unsorted"?"selected":""}>⏳ Unsorted — sort later</option>
+                  <option value="new" ${dec.target==="new"?"selected":""}>➕ New color…</option>
+                </select>
+                ${dec.target==="new" ? `<input type="text" placeholder="New color name" value="${esc(dec.new_color||"")}" style="padding:4px 8px;border:2px solid var(--pink-200);border-radius:8px;font-size:12px;width:130px"
+                  oninput="batchDecisions[${b.id}][${i.id}].new_color=this.value">` : ""}
+              </div>` : ""}
               ${dec.status==="partial"?`<div style="margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <input type="number" min="0" max="${i.qty_logged}" value="${dec.qty_approved}" style="width:60px;padding:4px 8px;border:2px solid var(--pink-100);border-radius:8px;font-size:13px"
                   oninput="batchDecisions[${b.id}][${i.id}].qty_approved=Number(this.value);refreshBatchPay(${b.id})">
@@ -2378,6 +2484,36 @@ async function loadBatches() {
   }).join("");
 }
 
+// Does this logged item belong to a group? (name IS the group, or "Group (Color)").
+// Mirrors the server's normalizeName so the preselected color matches what the worker would do.
+function normName(s) {
+  return (s || "").toLowerCase().replace(/[\u{1F300}-\u{1F9FF}\u2600-\u27BF\uFE0F]/gu, "")
+    .replace(/[()\/,\-:~˚ʚ♡ɞ]/g, " ").replace(/\s+/g, " ").trim();
+}
+function batchGroupInfo(prodItem) {
+  const norm = normName(prodItem.item_name);
+  let best = null;
+  allItems.forEach(it => {
+    const g = (it.item_group || "").trim(); if (!g || it.is_unsorted) return;
+    const gn = normName(g);
+    if ((norm === gn || norm.startsWith(gn + " ")) && (!best || gn.length > best.gn.length)) best = { group: g, gn };
+  });
+  if (!best) return null;
+  const variants = variantsOf(best.group);
+  // preselect: exact color name → color named in the contractor's note → unsorted
+  let pick = variants.find(v => normName(v.name) === norm);
+  if (!pick && prodItem.color_notes) {
+    const note = normName(prodItem.color_notes);
+    pick = variants.find(v => { const c = normName(colorLabel(v)); return c && (" " + note + " ").includes(" " + c + " "); });
+  }
+  return { group: best.group, variants, defaultTarget: pick ? "id:" + pick.id : "unsorted" };
+}
+function setBatchTarget(batchId, itemId, val) {
+  const d = batchDecisions[batchId][itemId];
+  d.target = val;
+  if (val === "new") loadBatches();   // re-render to show the name box
+}
+
 function setDecision(batchId, itemId, status) {
   if (!batchDecisions[batchId]) batchDecisions[batchId] = {};
   const cur = batchDecisions[batchId][itemId] || {};
@@ -2402,9 +2538,22 @@ function refreshBatchPay(batchId) {
 }
 
 async function submitBatchApproval(logId) {
-  const decisions = Object.entries(batchDecisions[logId]||{}).map(([itemId,d]) => ({ item_id: Number(itemId), ...d }));
+  const decisions = [];
+  for (const [itemId, d] of Object.entries(batchDecisions[logId]||{})) {
+    const { target, new_color, group, ...rest } = d;
+    const row = { item_id: Number(itemId), ...rest };
+    if (target && d.status !== "rejected") {
+      if (target.startsWith("id:")) row.inv_item_id = Number(target.slice(3));
+      else if (target === "unsorted") { row.to_unsorted = 1; row.group = group; }
+      else if (target === "new") {
+        if (!(new_color || "").trim()) return toast("Type the new color's name first", "error");
+        row.new_color = new_color.trim(); row.group = group;
+      }
+    }
+    decisions.push(row);
+  }
   const r = await api("approveBatch", { log_id: logId, decisions: JSON.stringify(decisions) });
-  if (r.ok) { toast(`Batch approved! Pay: $${r.payApproved} ✿`, "success"); loadBatches(); loadAll(); }
+  if (r.ok) { toast(`Batch approved! Pay: $${r.payApproved}${r.unsorted ? ` · ${r.unsorted} to Unsorted` : ""} ✿`, "success"); loadBatches(); loadAll(); }
   else toast(r.error, "error");
 }
 
