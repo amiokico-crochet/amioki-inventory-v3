@@ -123,6 +123,7 @@ export default {
       if (action === "getUnmatched")     return json({ ok: true, unmatched: await getUnmatched(env) });
       if (action === "addItem")          return json(await addItem(env, url.searchParams, ctx));
       if (action === "updateItem")       return json(await updateItem(env, url.searchParams, ctx, who));
+      if (action === "setItemGroup")     return json(await setItemGroup(env, url.searchParams, ctx, who));
       if (action === "deleteItem")       return json(await deleteItem(env, url.searchParams));
       if (action === "adjustStock")      return json(await adjustStock(env, url.searchParams, ctx, who));
       if (action === "resolveUnmatched") return json(await resolveUnmatched(env, url.searchParams, ctx, who));
@@ -334,6 +335,7 @@ async function getProfile(env, who) {
 function rowToItem(r) {
   return {
     id: r.id, name: r.name, category: r.category || "",
+    item_group: r.item_group || "",
     crocheter: r.crocheter, on_hand: r.on_hand, min_stock: r.min_stock,
     price: r.price || 0, cost: r.cost || 0,
     square_catalog_id: r.square_catalog_id || "",
@@ -382,15 +384,72 @@ async function updateCrocheterByMaster(env, params) {
 }
 
 // ═══════════════════════════════════════════════════════════
+// ITEM GROUPS (e.g. "Jellyfish" → Pink / Blue / Purple variants)
+// A group is a label on each variant. Every variant keeps its own on_hand
+// (Square sales + approved batches still hit the exact color), and the
+// dashboard rolls the variants up into one group total. No stock logic changes.
+// ═══════════════════════════════════════════════════════════
+
+let _groupColReady = false;
+async function ensureGroupColumn(env) {
+  if (_groupColReady) return;
+  const { results } = await env.DB.prepare("PRAGMA table_info(items)").all();
+  if (!results.some(c => c.name === "item_group")) {
+    try {
+      await env.DB.prepare("ALTER TABLE items ADD COLUMN item_group TEXT NOT NULL DEFAULT ''").run();
+    } catch (err) {
+      // Another request may have added it first — that's fine
+      if (!String(err.message).toLowerCase().includes("duplicate column")) throw err;
+    }
+  }
+  _groupColReady = true;
+}
+
+// Reuse existing casing so "jellyfish" and "Jellyfish" never become two groups
+async function canonGroup(env, raw) {
+  const g = (raw || "").trim().replace(/\s+/g, " ");
+  if (!g) return "";
+  const hit = await env.DB.prepare(
+    "SELECT item_group FROM items WHERE item_group = ? COLLATE NOCASE AND item_group != '' LIMIT 1"
+  ).bind(g).first();
+  return hit ? hit.item_group : g;
+}
+
+async function setItemGroup(env, params, ctx, who) {
+  await ensureGroupColumn(env);
+  const ids = (params.get("ids") || "").split(",").map(Number).filter(n => n > 0);
+  if (!ids.length) return { ok: false, error: "ids required" };
+  const group = await canonGroup(env, params.get("group"));   // "" = ungroup
+  const now = new Date().toISOString();
+  const marks = ids.map(() => "?").join(",");
+  const { results: rows } = await env.DB.prepare(
+    `SELECT id, name, crocheter FROM items WHERE id IN (${marks})`
+  ).bind(...ids).all();
+  const allowed = rows.filter(r => who !== "ami" || r.crocheter === "Amioki");
+  if (!allowed.length) return { ok: false, error: "No items you can edit" };
+  await env.DB.batch(allowed.map(r =>
+    env.DB.prepare("UPDATE items SET item_group = ?, updated_at = ? WHERE id = ?").bind(group, now, r.id)
+  ));
+  ctx.waitUntil(auditLog(env, {
+    action: group ? "group_items" : "ungroup_items",
+    item: group || "(none)", qty: allowed.length,
+    note: `${group ? "Grouped" : "Ungrouped"}: ${allowed.map(r => r.name).join(", ")} (by ${who})`
+  }));
+  return { ok: true, group, updated: allowed.length, skipped: rows.length - allowed.length };
+}
+
+// ═══════════════════════════════════════════════════════════
 // INVENTORY WRITES
 // ═══════════════════════════════════════════════════════════
 
 async function addItem(env, params, ctx) {
   const name = (params.get("name") || "").trim();
   if (!name) return { ok: false, error: "Name required" };
+  await ensureGroupColumn(env);
   const item = {
     name,
     category:          (params.get("category") || "").trim(),
+    item_group:        await canonGroup(env, params.get("item_group")),
     crocheter:         (params.get("crocheter") || "Amioki").trim(),
     on_hand:           Math.max(0, Number(params.get("on_hand")) || 0),
     min_stock:         Math.max(0, Number(params.get("min_stock")) || 0),
@@ -400,9 +459,9 @@ async function addItem(env, params, ctx) {
   };
   try {
     const result = await env.DB.prepare(
-      `INSERT INTO items (name, category, crocheter, on_hand, min_stock, price, cost, square_catalog_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(item.name, item.category, item.crocheter, item.on_hand, item.min_stock,
+      `INSERT INTO items (name, category, item_group, crocheter, on_hand, min_stock, price, cost, square_catalog_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(item.name, item.category, item.item_group, item.crocheter, item.on_hand, item.min_stock,
       item.price, item.cost, item.square_catalog_id).run();
     ctx.waitUntil(auditLog(env, { action: "add_item", item: item.name, qty: item.on_hand, note: `Created (${item.crocheter})` }));
     return { ok: true, id: result.meta.last_row_id, item };
@@ -422,6 +481,10 @@ async function updateItem(env, params, ctx, who) {
   ["name", "category", "crocheter", "square_catalog_id"].forEach(k => {
     const v = params.get(k); if (v !== null) patch[k] = v.trim();
   });
+  if (params.get("item_group") !== null) {
+    await ensureGroupColumn(env);
+    patch.item_group = await canonGroup(env, params.get("item_group"));
+  }
   ["on_hand", "min_stock"].forEach(k => {
     const v = params.get(k); if (v !== null && v !== "") patch[k] = Math.floor(Number(v));
   });
