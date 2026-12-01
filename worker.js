@@ -51,6 +51,8 @@ export default {
     const action = url.searchParams.get("action") || "";
 
     try {
+      try { await ensureGroupColumn(env); } catch (e) { console.error("ensureGroupColumn:", e.message); }
+
       if (request.method === "POST" && action === "squareWebhook") {
         return await handleSquareWebhook(request, env, ctx);
       }
@@ -124,6 +126,7 @@ export default {
       if (action === "addItem")          return json(await addItem(env, url.searchParams, ctx));
       if (action === "updateItem")       return json(await updateItem(env, url.searchParams, ctx, who));
       if (action === "setItemGroup")     return json(await setItemGroup(env, url.searchParams, ctx, who));
+      if (action === "sortUnsorted")     return json(await sortUnsorted(env, url.searchParams, ctx, who));
       if (action === "deleteItem")       return json(await deleteItem(env, url.searchParams));
       if (action === "adjustStock")      return json(await adjustStock(env, url.searchParams, ctx, who));
       if (action === "resolveUnmatched") return json(await resolveUnmatched(env, url.searchParams, ctx, who));
@@ -270,9 +273,9 @@ async function getInventory(env, who) {
   const role = ROLES[who];
   let stmt;
   if (role.isMaster) {
-    stmt = env.DB.prepare("SELECT * FROM items WHERE archived = 0 ORDER BY crocheter, name");
+    stmt = env.DB.prepare("SELECT * FROM items WHERE archived = 0 AND NOT (is_unsorted = 1 AND on_hand <= 0) ORDER BY crocheter, name");
   } else {
-    stmt = env.DB.prepare("SELECT * FROM items WHERE crocheter = ? AND archived = 0 ORDER BY name").bind(role.filter);
+    stmt = env.DB.prepare("SELECT * FROM items WHERE crocheter = ? AND archived = 0 AND NOT (is_unsorted = 1 AND on_hand <= 0) ORDER BY name").bind(role.filter);
   }
   const { results } = await stmt.all();
   return results.map(rowToItem);
@@ -335,7 +338,7 @@ async function getProfile(env, who) {
 function rowToItem(r) {
   return {
     id: r.id, name: r.name, category: r.category || "",
-    item_group: r.item_group || "",
+    item_group: r.item_group || "", is_unsorted: r.is_unsorted || 0,
     crocheter: r.crocheter, on_hand: r.on_hand, min_stock: r.min_stock,
     price: r.price || 0, cost: r.cost || 0,
     square_catalog_id: r.square_catalog_id || "",
@@ -394,9 +397,15 @@ let _groupColReady = false;
 async function ensureGroupColumn(env) {
   if (_groupColReady) return;
   const { results } = await env.DB.prepare("PRAGMA table_info(items)").all();
-  if (!results.some(c => c.name === "item_group")) {
+  const have = new Set(results.map(c => c.name));
+  const wanted = [
+    ["item_group",  "TEXT NOT NULL DEFAULT ''"],
+    ["is_unsorted", "INTEGER NOT NULL DEFAULT 0"]   // 1 = holding pile for a group's not-yet-sorted pieces
+  ];
+  for (const [col, def] of wanted) {
+    if (have.has(col)) continue;
     try {
-      await env.DB.prepare("ALTER TABLE items ADD COLUMN item_group TEXT NOT NULL DEFAULT ''").run();
+      await env.DB.prepare(`ALTER TABLE items ADD COLUMN ${col} ${def}`).run();
     } catch (err) {
       // Another request may have added it first — that's fine
       if (!String(err.message).toLowerCase().includes("duplicate column")) throw err;
@@ -436,6 +445,113 @@ async function setItemGroup(env, params, ctx, who) {
     note: `${group ? "Grouped" : "Ungrouped"}: ${allowed.map(r => r.name).join(", ")} (by ${who})`
   }));
   return { ok: true, group, updated: allowed.length, skipped: rows.length - allowed.length };
+}
+
+// ── Batch routing + sorting ─────────────────────────────
+// A logged name "belongs" to a group when it IS the group name ("Jellyfish") or starts with it
+// ("Jellyfish (Teal)"). Longest group name wins.
+function groupForName(norm, groupNames) {
+  let best = null;
+  for (const g of groupNames) {
+    if (norm === g.norm || norm.startsWith(g.norm + " ")) {
+      if (!best || g.norm.length > best.norm.length) best = g;
+    }
+  }
+  return best;
+}
+function cleanColor(s) { return (s || "").replace(/[()\[\]]/g, " ").replace(/\s+/g, " ").trim(); }
+function groupsOf(pool) {
+  const gm = new Map();
+  pool.forEach(r => {
+    const g = (r.item_group || "").trim();
+    if (g && !gm.has(g.toLowerCase())) gm.set(g.toLowerCase(), { name: g, norm: normalizeName(g) });
+  });
+  return gm;
+}
+
+// One unsorted holding pile per group + crocheter. Counts toward the group total.
+async function getUnsortedPile(env, group, crocheter) {
+  const hit = await env.DB.prepare(
+    "SELECT * FROM items WHERE is_unsorted = 1 AND item_group = ? COLLATE NOCASE AND crocheter = ? AND archived = 0"
+  ).bind(group, crocheter).first();
+  if (hit) return hit;
+  const name = `${group} · Unsorted (${crocheter})`;
+  const ins = await env.DB.prepare(
+    "INSERT INTO items (name, category, item_group, is_unsorted, crocheter, on_hand, updated_at) VALUES (?, '', ?, 1, ?, 0, ?)"
+  ).bind(name, group, crocheter, new Date().toISOString()).run();
+  return { id: ins.meta.last_row_id, name, item_group: group, crocheter, on_hand: 0, is_unsorted: 1 };
+}
+
+// Name → inventory row for paths that add stock without an approval screen
+// (manual delivery, Ami goals): exact color match, else the group's unsorted pile, else null.
+async function routeByName(env, pool, rawName, crocheter) {
+  const norm = normalizeName(rawName);
+  const exact = pool.find(r => normalizeName(r.name) === norm);
+  if (exact) return exact;
+  const g = groupForName(norm, [...groupsOf(pool).values()]);
+  return g ? await getUnsortedPile(env, g.name, crocheter) : null;
+}
+
+// Find "Group (Color)" or create it (copying price/cost/category from a sibling color)
+async function getOrCreateVariant(env, group, color, crocheter) {
+  const c = cleanColor(color);
+  const name = `${group} (${c})`;
+  const norm = normalizeName(name);
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM items WHERE item_group = ? COLLATE NOCASE AND is_unsorted = 0 AND archived = 0"
+  ).bind(group).all();
+  const hit = results.find(r => normalizeName(r.name) === norm);
+  if (hit) return hit;
+  const same = await env.DB.prepare("SELECT * FROM items WHERE name = ? COLLATE NOCASE AND is_unsorted = 0").bind(name).first();
+  if (same) {
+    await env.DB.prepare("UPDATE items SET item_group = ?, archived = 0, updated_at = ? WHERE id = ?")
+      .bind(group, new Date().toISOString(), same.id).run();
+    return { ...same, item_group: group, archived: 0 };
+  }
+  const sib = results[0] || {};
+  const ins = await env.DB.prepare(
+    `INSERT INTO items (name, category, item_group, is_unsorted, crocheter, on_hand, min_stock, price, cost, updated_at)
+     VALUES (?, ?, ?, 0, ?, 0, 0, ?, ?, ?)`
+  ).bind(name, sib.category || "", group, crocheter, sib.price || 0, sib.cost || 0, new Date().toISOString()).run();
+  return { id: ins.meta.last_row_id, name, item_group: group, crocheter, on_hand: 0, is_unsorted: 0 };
+}
+
+// Move pieces out of an unsorted pile into a real color (existing or brand new). Group total doesn't change.
+async function sortUnsorted(env, params, ctx, who) {
+  await ensureGroupColumn(env);
+  const id = Number(params.get("id"));
+  const pile = await env.DB.prepare("SELECT * FROM items WHERE id = ? AND is_unsorted = 1").bind(id).first();
+  if (!pile) return { ok: false, error: "Unsorted pile not found" };
+  if (who === "ami" && pile.crocheter !== "Amioki") return { ok: false, error: "Not your item" };
+  const qty = Math.floor(Number(params.get("qty")) || pile.on_hand);
+  if (qty <= 0 || qty > pile.on_hand) return { ok: false, error: `Enter a number from 1 to ${pile.on_hand}` };
+
+  let target = null;
+  const targetId = Number(params.get("target_id")) || 0;
+  const newColor = cleanColor(params.get("new_color"));
+  if (targetId) {
+    target = await env.DB.prepare(
+      "SELECT * FROM items WHERE id = ? AND is_unsorted = 0 AND archived = 0"
+    ).bind(targetId).first();
+    if (!target || (target.item_group || "").toLowerCase() !== (pile.item_group || "").toLowerCase())
+      return { ok: false, error: "Pick a color from this group" };
+  } else if (newColor) {
+    target = await getOrCreateVariant(env, pile.item_group, newColor, pile.crocheter);
+  } else {
+    return { ok: false, error: "Pick a color or add a new one" };
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE items SET on_hand = on_hand - ?, updated_at = ? WHERE id = ?").bind(qty, now, pile.id),
+    env.DB.prepare("UPDATE items SET on_hand = on_hand + ?, updated_at = ? WHERE id = ?").bind(qty, now, target.id),
+    env.DB.prepare("INSERT INTO sales_log (item_id, item_name, qty, type, note) VALUES (?, ?, ?, 'adjust', ?)")
+      .bind(pile.id, pile.name, -qty, `Sorted into ${target.name}`),
+    env.DB.prepare("INSERT INTO sales_log (item_id, item_name, qty, type, note) VALUES (?, ?, ?, 'adjust', ?)")
+      .bind(target.id, target.name, qty, `Sorted from ${pile.item_group} unsorted`)
+  ]);
+  ctx.waitUntil(auditLog(env, { action: "sort_unsorted", item: target.name, qty, note: `From ${pile.name} (by ${who})` }));
+  return { ok: true, moved: qty, target: target.name, remaining: pile.on_hand - qty };
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -760,14 +876,14 @@ async function matchItem(env, catalogId, name) {
   // 1. Catalog ID exact match — most reliable, always try first
   if (catalogId) {
     const m = await env.DB.prepare(
-      "SELECT * FROM items WHERE square_catalog_id = ? AND archived = 0"
+      "SELECT * FROM items WHERE square_catalog_id = ? AND archived = 0 AND is_unsorted = 0"
     ).bind(catalogId).first();
     if (m) return m;
   }
   if (!name) return null;
 
   const norm = normalizeName(name);
-  const { results } = await env.DB.prepare("SELECT * FROM items WHERE archived = 0").all();
+  const { results } = await env.DB.prepare("SELECT * FROM items WHERE archived = 0 AND is_unsorted = 0").all();
 
   // 2. Exact normalized name match
   const exact = results.find(r => normalizeName(r.name) === norm);
@@ -1702,8 +1818,14 @@ async function approveBatch(env, params, ctx) {
 
   const now = new Date().toISOString();
   const { results: allActive } = await env.DB.prepare(
-    "SELECT id, on_hand, name FROM items WHERE archived = 0"
+    "SELECT id, on_hand, name, item_group, is_unsorted FROM items WHERE archived = 0"
   ).all();
+  // Real (non-pile) items are the only candidates for name matching; groups come from their labels
+  const matchPool = allActive.filter(r => !r.is_unsorted);
+  const groupMap = groupsOf(matchPool);
+  const groupNames = [...groupMap.values()];
+  const crocheterKey = (ROLES[log.crocheter] && ROLES[log.crocheter].filter) || log.crocheter_name || "Amioki";
+  let unsortedCount = 0;
 
   let payApproved = 0;
   let allDone     = true;
@@ -1731,14 +1853,41 @@ async function approveBatch(env, params, ctx) {
     const qtyToAdd = qtyApproved || item.qty_logged;
     payApproved += (item.piece_rate || 0) * qtyToAdd * (adjPct / 100);
 
-    // Fix 7 — Use normalizeName() for consistent matching (same as matchItem)
+    // Where does this stock go?
+    //   1. Ami picked a color on the approval screen (existing / brand new / unsorted)
+    //   2. exact name match            ("Jellyfish (Pink)" → that color)
+    //   3. name belongs to a group     ("Jellyfish", "Jellyfish (Teal)") → the group's unsorted pile
+    //   4. fuzzy name match (Fix 7: normalizeName() — fixes Mama Possum/special chars)
     const normTarget = normalizeName(item.item_name);
-    let invItem = allActive.find(r => normalizeName(r.name) === normTarget) || null;
+    let invItem = null, routedNote = "";
+
+    if (d.inv_item_id) {
+      invItem = matchPool.find(r => r.id === Number(d.inv_item_id)) || null;
+    } else if (d.new_color || d.to_unsorted) {
+      const gHit = groupMap.get(String(d.group || "").trim().toLowerCase()) || groupForName(normTarget, groupNames);
+      if (gHit) {
+        if (cleanColor(d.new_color)) {
+          invItem = await getOrCreateVariant(env, gHit.name, d.new_color, crocheterKey);
+          routedNote = ` → new color ${cleanColor(d.new_color)}`;
+        } else {
+          invItem = await getUnsortedPile(env, gHit.name, crocheterKey);
+          routedNote = ` → unsorted (logged "${item.item_name}")`; unsortedCount += qtyToAdd;
+        }
+      }
+    }
+    if (!invItem) invItem = matchPool.find(r => normalizeName(r.name) === normTarget) || null;
+    if (!invItem) {
+      const gHit = groupForName(normTarget, groupNames);
+      if (gHit) {
+        invItem = await getUnsortedPile(env, gHit.name, crocheterKey);
+        routedNote = ` → unsorted (logged "${item.item_name}")`; unsortedCount += qtyToAdd;
+      }
+    }
 
     if (!invItem) {
       const sqWords = normTarget.split(/\s+/).filter(Boolean);
       let bestScore = 0;
-      for (const r of allActive) {
+      for (const r of matchPool) {
         const dbNorm  = normalizeName(r.name);
         const dbWords = dbNorm.split(/\s+/).filter(Boolean);
         const sqSet   = new Set(sqWords);
@@ -1755,14 +1904,13 @@ async function approveBatch(env, params, ctx) {
     }
 
     if (invItem) {
-      const newQty = invItem.on_hand + qtyToAdd;
-      invItem.on_hand = newQty;
+      // Atomic add (two lines in one batch can land on the same color)
       await env.DB.batch([
-        env.DB.prepare("UPDATE items SET on_hand = ?, updated_at = ? WHERE id = ?")
-          .bind(newQty, now, invItem.id),
+        env.DB.prepare("UPDATE items SET on_hand = on_hand + ?, updated_at = ? WHERE id = ?")
+          .bind(qtyToAdd, now, invItem.id),
         env.DB.prepare(
           `INSERT INTO sales_log (item_id, item_name, qty, type, note) VALUES (?, ?, ?, 'adjust', ?)`
-        ).bind(invItem.id, item.item_name, qtyToAdd, `Approved batch #${logId}`)
+        ).bind(invItem.id, item.item_name, qtyToAdd, `Approved batch #${logId}${routedNote}`)
       ]);
     } else {
       ctx.waitUntil(auditLog(env, {
@@ -1801,7 +1949,7 @@ async function approveBatch(env, params, ctx) {
     note: `Batch #${logId} ${newStatus}. Pay: $${payApproved.toFixed(2)}`
   }));
 
-  return { ok: true, status: newStatus, payApproved: payApproved.toFixed(2) };
+  return { ok: true, status: newStatus, payApproved: payApproved.toFixed(2), unsorted: unsortedCount };
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1886,9 +2034,12 @@ async function manualDelivery(env, params, ctx) {
   // Exact match first, then Jaccard fuzzy — never first-word-only LIKE
   const normTarget = (ci.item_name || "").toLowerCase().trim();
   const { results: allActiveItems } = await env.DB.prepare(
-    "SELECT id, on_hand, name FROM items WHERE archived = 0"
+    "SELECT id, on_hand, name, item_group FROM items WHERE archived = 0 AND is_unsorted = 0"
   ).all();
   let invItem = allActiveItems.find(r => r.name.toLowerCase().trim() === normTarget) || null;
+  // Group-aware: "Jellyfish" with no color goes to the group's unsorted pile instead of a random color
+  if (!invItem) invItem = await routeByName(env, allActiveItems, ci.item_name,
+    (ROLES[ci.crocheter] && ROLES[ci.crocheter].filter) || ci.crocheter_name || "Amioki");
   if (!invItem) {
     const sqWords = normTarget.split(/\s+/).filter(Boolean);
     let bestScore = 0;
@@ -2371,10 +2522,11 @@ async function logAmiGoalBatch(env, params, who, ctx) {
     // ── AUTO-UPDATE INVENTORY (no approval needed for Ami) ──
     const normTarget = goalItem.item_name.toLowerCase().trim();
     const { results: allActive } = await env.DB.prepare(
-      "SELECT id, on_hand, name FROM items WHERE archived = 0"
+      "SELECT id, on_hand, name, item_group FROM items WHERE archived = 0 AND is_unsorted = 0"
     ).all();
 
     let invItem = allActive.find(r => r.name.toLowerCase().trim() === normTarget) || null;
+    if (!invItem) invItem = await routeByName(env, allActive, goalItem.item_name, "Amioki");
 
     if (!invItem) {
       const sqWords = normTarget.split(/\s+/).filter(Boolean);
