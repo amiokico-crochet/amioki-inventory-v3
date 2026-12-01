@@ -915,7 +915,11 @@ const $ = id => document.getElementById(id);
 
 let token = null, selectedRole = null, myContracts = [];
 let batchItems = [];
+let portalGroups = [];   // [{ name, norm, colors: ["Pink", "Blue"] }]
+const normGroupName = s => (s || "").toLowerCase().replace(/[()\/,\-:~]/g, " ").replace(/\s+/g, " ").trim();
+
 let pieceRates = [];
+let pickerEntries = null; // server-built list: contract + inventory items, each already linked to inventory
 let allKnownItems = []; // contract items + piece rate items combined for search
 
 // ── SESSION RESTORE (role-specific keys — each device/role saves separately) ──
@@ -1027,6 +1031,8 @@ function showApp() {
     // Crocheters get normal tabs
     loadContract();
     loadPieceRates();
+    loadPortalGroups();
+    loadBatchPicker();
   }
 }
 
@@ -1128,8 +1134,24 @@ async function loadPieceRates() {
   if (r.ok) { pieceRates = r.rates || []; buildSearchItems(); }
 }
 
+async function loadBatchPicker() {
+  try {
+    const r = await api("getBatchPicker");
+    if (r.ok && Array.isArray(r.entries)) { pickerEntries = r.entries; buildSearchItems(); }
+  } catch (e) { /* falls back to contract + piece-rate list below */ }
+}
+
 function buildSearchItems() {
   allKnownItems = [];
+  if (pickerEntries) {
+    allKnownItems = pickerEntries.map(e => ({
+      item_name: e.item_name, piece_rate: e.piece_rate || 0, is_contract: !!e.is_contract,
+      contract_item_id: e.contract_item_id || null, remaining: e.remaining || null,
+      tag: e.tag || "", master_note: e.master_note || "",
+      inv_item_id: e.inv_item_id || null, linked: !!e.linked
+    }));
+    return;
+  }
   // Contract items first (across all active contracts)
   myContracts.forEach(c => {
     (c.items || []).forEach(i => {
@@ -1182,10 +1204,11 @@ document.addEventListener("click", e => {
 
 function renderDropdown(items, query, showCustom) {
   const rows = items.map(i => `
-    <div class="item-dropdown-item" data-name="${esc(i.item_name)}" data-rate="${i.piece_rate}" data-contract="${i.is_contract}" data-cid="${i.contract_item_id||""}" data-remaining="${i.remaining||""}" data-note="${esc(i.master_note||"")}">
+    <div class="item-dropdown-item" data-name="${esc(i.item_name)}" data-rate="${i.piece_rate}" data-contract="${i.is_contract}" data-cid="${i.contract_item_id||""}" data-remaining="${i.remaining||""}" data-note="${esc(i.master_note||"")}" data-inv="${i.inv_item_id||""}" data-linked="${i.linked ? "1" : ""}">
       <div>
         <span class="iname">${esc(i.item_name)}</span>
         <span class="itag">${esc(i.tag)}</span>
+        ${pickerEntries && !i.linked ? `<span class="itag" style="background:#fff3cd;color:#8a6d00">⚠️ not in inventory yet</span>` : ""}
         ${i.master_note ? `<div class="color-note">🎨 ${esc(i.master_note)}</div>` : ""}
       </div>
       <span class="irate">$${(i.piece_rate||0).toFixed(2)}/ea</span>
@@ -1193,7 +1216,7 @@ function renderDropdown(items, query, showCustom) {
 
   const customRow = showCustom && query ? `
     <div class="item-dropdown-item" data-name="${esc(query)}" data-rate="0" data-contract="false" data-cid="" data-remaining="">
-      <div><span class="iname">+ Add "${esc(query)}"</span><span class="itag">custom</span></div>
+      <div><span class="iname">+ Add "${esc(query)}"</span><span class="itag" style="background:#fff3cd;color:#8a6d00">⚠️ not in inventory — Ami will link it</span></div>
       <span class="irate">rate TBD</span>
     </div>` : "";
 
@@ -1208,17 +1231,55 @@ function renderDropdown(items, query, showCustom) {
       const cid = el.dataset.cid ? Number(el.dataset.cid) : null;
       const remaining = el.dataset.remaining ? Number(el.dataset.remaining) : null;
       const masterNote = el.dataset.note || "";
+      const invId = el.dataset.inv ? Number(el.dataset.inv) : null;
+      const linked = !!el.dataset.linked;
 
-      if (isContract && cid && batchItems.find(b => b.contract_item_id === cid)) {
-        toast("Already added ✿", "error");
+      // Same item picked twice → just add to the quantity (no duplicate rows)
+      // (group items like "Jellyfish" can repeat — each row gets its own color)
+      const isGroupRow = !!portalGroupFor(name);
+      const dupe = isGroupRow ? null : batchItems.find(b => (cid && b.contract_item_id === cid) || (invId && b.inv_item_id === invId) ||
+        normGroupName(b.item_name) === normGroupName(name));
+      if (dupe) {
+        dupe.qty = (dupe.qty || 1) + 1;
+        toast("Already in your batch — added 1 more ✿", "success");
       } else {
-        batchItems.push({ item_name: name, qty: 1, is_contract: isContract, contract_item_id: cid, piece_rate: rate, color_notes: "", remaining, master_note: masterNote });
-        renderBatchItems();
+        batchItems.push({ item_name: name, qty: 1, is_contract: isContract, contract_item_id: cid, inv_item_id: invId, linked,
+          piece_rate: rate, color_notes: "", remaining, master_note: masterNote });
       }
+      renderBatchItems();
       searchInput.value = "";
       dropdown.classList.remove("show");
     });
   });
+}
+
+// ── Item groups: "Jellyfish" has colors; ask which one when logging ──
+async function loadPortalGroups() {
+  try {
+    const r = await api("getInventory");
+    if (!r.ok) return;
+    const map = new Map();
+    (r.items || []).forEach(i => {
+      const g = (i.item_group || "").trim();
+      if (!g || i.is_unsorted) return;
+      if (!map.has(g.toLowerCase())) map.set(g.toLowerCase(), { name: g, norm: normGroupName(g), colors: [] });
+      let c = i.name; if (c.toLowerCase().startsWith(g.toLowerCase())) c = c.slice(g.length);
+      c = c.replace(/[()\[\]]/g, " ").replace(/\s+/g, " ").trim();
+      if (c) map.get(g.toLowerCase()).colors.push(c);
+    });
+    portalGroups = [...map.values()];
+    portalGroups.forEach(g => g.colors.sort((a, b) => a.localeCompare(b)));
+    renderBatchItems();
+  } catch (e) { /* color picker is optional — logging still works without it */ }
+}
+// Only for the whole-group name ("Jellyfish"); "Jellyfish (Pink)" already says its color
+function portalGroupFor(itemName) {
+  const n = normGroupName(itemName);
+  return portalGroups.find(g => g.norm === n) || null;
+}
+function colorNoteFor(item) {
+  const choice = item.color_choice && item.color_choice !== "__other" ? item.color_choice : "";
+  return [choice, (item.color_notes || "").trim()].filter(Boolean).join(" — ");
 }
 
 function renderBatchItems() {
@@ -1236,6 +1297,9 @@ function renderBatchItems() {
           <div class="batch-row-name">${esc(item.item_name)}</div>
           <div class="batch-row-rate">${item.piece_rate ? "$" + item.piece_rate.toFixed(2) + "/ea" : "rate TBD"}${item.remaining ? " · " + item.remaining + " remaining in contract" : ""}</div>
           ${item.master_note ? `<div class="color-note">🎨 Ami's note: ${esc(item.master_note)}</div>` : ""}
+          ${pickerEntries ? (item.linked
+            ? `<div style="font-size:11px;color:#2e7d4f;margin-top:2px">✅ matches inventory</div>`
+            : `<div style="font-size:11px;color:#8a6d00;margin-top:2px">⚠️ not in inventory yet — Ami will link it</div>`) : ""}
         </div>
         <span class="batch-row-tag ${item.is_contract ? "contract" : "bonus"}">${item.is_contract ? "📋 contract" : "✨ bonus"}</span>
         <button class="batch-row-remove" onclick="removeBatchItem(${idx})">×</button>
@@ -1246,7 +1310,17 @@ function renderBatchItems() {
           <input type="number" class="qty-num" min="1" value="${item.qty}" onchange="batchItems[${idx}].qty=Math.max(1,Number(this.value));renderBatchItems()">
           <button class="qty-btn" onclick="changeBatchQty(${idx},1)">+</button>
         </div>
-        <input type="text" placeholder="🎨 Color notes" value="${esc(item.color_notes)}"
+        ${(() => {
+          const g = portalGroupFor(item.item_name);
+          if (!g) return "";
+          return `<select style="padding:7px 10px;border:1.5px solid var(--pink-200);border-radius:8px;font-size:12px;background:white"
+            onchange="batchItems[${idx}].color_choice=this.value;renderBatchItems()">
+            <option value="">🎨 Which color?</option>
+            ${g.colors.map(c => `<option value="${esc(c)}" ${item.color_choice === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            <option value="__other" ${item.color_choice === "__other" ? "selected" : ""}>Other / not sure</option>
+          </select>`;
+        })()}
+        <input type="text" placeholder="${portalGroupFor(item.item_name) && item.color_choice === "__other" ? "🎨 What color is it? (Ami will sort it)" : "🎨 Color notes"}" value="${esc(item.color_notes)}"
           style="flex:1;min-width:120px;padding:7px 10px;border:1.5px solid var(--pink-200);border-radius:8px;font-size:12px;background:white"
           oninput="batchItems[${idx}].color_notes=this.value">
       </div>
@@ -1297,7 +1371,8 @@ $("submitBatchBtn").addEventListener("click", async () => {
       items: JSON.stringify(batchItems.map(i => ({
         item_name: i.item_name, qty: i.qty,
         is_contract: i.is_contract, contract_item_id: i.contract_item_id,
-        color_notes: i.color_notes
+        inv_item_id: i.inv_item_id || null,
+        color_notes: colorNoteFor(i)
       }))),
       notes: $("batchNotesInput").value
     });
@@ -1308,6 +1383,7 @@ $("submitBatchBtn").addEventListener("click", async () => {
     renderBatchItems();
     $("batchNotesInput").value = "";
     await loadContract();
+    loadBatchPicker();
     setTimeout(() => { document.querySelector('[data-tab="qc"]').click(); loadQCBatchPicker(); }, 1500);
   } catch (err) { toast(err.message, "error"); }
   finally { btn.disabled = false; btn.textContent = "Submit Batch ✿"; }
