@@ -104,6 +104,7 @@ export default {
 
       // ── CROCHETER actions ──
       if (action === "getPieceRates")  return json({ ok: true, rates: await getPieceRates(env, url.searchParams.get("crocheter")) });
+      if (action === "getBatchPicker") return json({ ok: true, entries: await getBatchPicker(env, who) });
       if (action === "logProduction")  return json(await logProduction(env, url.searchParams, who, ctx));
       if (action === "getMyBatches")   return json({ ok: true, batches: await getMyBatches(env, who) });
       if (action === "submitQC")       return json(await submitQC(env, url.searchParams, who));
@@ -179,6 +180,8 @@ export default {
       if (!role.isMaster) return json({ ok: false, error: "Master only" }, 403);
 
       if (action === "getArchive")           return json({ ok: true, archived: await getArchive(env) });
+      if (action === "getUnmatchedBatches")  return json({ ok: true, unmatched: await getUnmatchedBatches(env) });
+      if (action === "resolveUnmatchedBatch") return json(await resolveUnmatchedBatch(env, url.searchParams, ctx, who));
       if (action === "restoreItem")          return json(await restoreItem(env, url.searchParams, ctx));
       if (action === "archiveItem")          return json(await archiveItemManual(env, url.searchParams, ctx));
       if (action === "getCrocheters")        return json({ ok: true, crocheters: await getCrocheters(env) });
@@ -411,6 +414,20 @@ async function ensureGroupColumn(env) {
       if (!String(err.message).toLowerCase().includes("duplicate column")) throw err;
     }
   }
+  // Batch ↔ inventory linking
+  const pcols = new Set((await env.DB.prepare("PRAGMA table_info(production_items)").all()).results.map(c => c.name));
+  if (pcols.size && !pcols.has("inv_item_id")) {
+    try { await env.DB.prepare("ALTER TABLE production_items ADD COLUMN inv_item_id INTEGER").run(); }
+    catch (err) { if (!String(err.message).toLowerCase().includes("duplicate column")) throw err; }
+  }
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS item_aliases (
+    alias_norm TEXT PRIMARY KEY, item_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS unmatched_batch (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT DEFAULT 'batch', log_id INTEGER, prod_item_id INTEGER,
+    item_name TEXT NOT NULL, name_norm TEXT NOT NULL, qty INTEGER NOT NULL,
+    crocheter TEXT DEFAULT '', crocheter_name TEXT DEFAULT '', note TEXT DEFAULT '',
+    status TEXT DEFAULT 'pending', resolution TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_at TEXT)`).run();
   _groupColReady = true;
 }
 
@@ -482,14 +499,168 @@ async function getUnsortedPile(env, group, crocheter) {
   return { id: ins.meta.last_row_id, name, item_group: group, crocheter, on_hand: 0, is_unsorted: 1 };
 }
 
-// Name → inventory row for paths that add stock without an approval screen
-// (manual delivery, Ami goals): exact color match, else the group's unsorted pile, else null.
-async function routeByName(env, pool, rawName, crocheter) {
+// ── Linking logged names to inventory (NO fuzzy guessing) ─────────────
+// Order: the item the crocheter picked (id) → exact name → alias Ami taught us → group's unsorted pile.
+// Anything else is NOT guessed: it goes to the Unmatched list for Ami to link or create.
+async function loadAliases(env) {
+  const { results } = await env.DB.prepare("SELECT alias_norm, item_id FROM item_aliases").all();
+  return new Map(results.map(r => [r.alias_norm, r.item_id]));
+}
+async function saveAlias(env, rawName, itemId) {
+  const n = normalizeName(rawName);
+  if (!n || !itemId) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO item_aliases (alias_norm, item_id) VALUES (?, ?)").bind(n, itemId).run();
+}
+function previewStockTarget(pool, aliases, groupNames, rawName, linkedId) {
+  if (linkedId) {
+    const it = pool.find(r => r.id === Number(linkedId));
+    if (it) return { kind: "item", item: it, via: "link" };
+  }
   const norm = normalizeName(rawName);
   const exact = pool.find(r => normalizeName(r.name) === norm);
-  if (exact) return exact;
-  const g = groupForName(norm, [...groupsOf(pool).values()]);
-  return g ? await getUnsortedPile(env, g.name, crocheter) : null;
+  if (exact) return { kind: "item", item: exact, via: "name" };
+  const aid = aliases.get(norm);
+  if (aid) { const it = pool.find(r => r.id === aid); if (it) return { kind: "item", item: it, via: "alias" }; }
+  const g = groupForName(norm, groupNames);
+  if (g) return { kind: "group", group: g.name };
+  return { kind: "none" };
+}
+// Same, but creates the group's unsorted pile when that's where it belongs. → { item, note } | null
+async function resolveStockTarget(env, { pool, aliases, name, linkedId, crocheter }) {
+  const groupNames = [...groupsOf(pool).values()];
+  const pv = previewStockTarget(pool, aliases, groupNames, name, linkedId);
+  if (pv.kind === "item") return { item: pv.item, note: "" };
+  if (pv.kind === "group") return { item: await getUnsortedPile(env, pv.group, crocheter), note: ` → unsorted (logged "${name}")`, pile: true };
+  return null;
+}
+async function queueUnmatched(env, e) {
+  if (e.prodItemId) {
+    const ex = await env.DB.prepare("SELECT id FROM unmatched_batch WHERE prod_item_id = ? AND source = ?")
+      .bind(e.prodItemId, e.source).first();
+    if (ex) return ex.id;
+  }
+  const r = await env.DB.prepare(
+    `INSERT INTO unmatched_batch (source, log_id, prod_item_id, item_name, name_norm, qty, crocheter, crocheter_name, note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(e.source, e.logId || null, e.prodItemId || null, e.name, normalizeName(e.name), e.qty,
+    e.crocheter || "", e.crocheterName || "", e.note || "").run();
+  return r.meta.last_row_id;
+}
+async function addStockTo(env, itemId, qty, loggedName, note) {
+  const now = new Date().toISOString();
+  const it = await env.DB.prepare("SELECT name FROM items WHERE id = ?").bind(itemId).first();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE items SET on_hand = on_hand + ?, updated_at = ? WHERE id = ?").bind(qty, now, itemId),
+    env.DB.prepare("INSERT INTO sales_log (item_id, item_name, qty, type, note) VALUES (?, ?, ?, 'adjust', ?)")
+      .bind(itemId, loggedName || it?.name || "", qty, note)
+  ]);
+}
+
+async function getUnmatchedBatches(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM unmatched_batch WHERE status = 'pending' ORDER BY created_at DESC, id DESC"
+  ).all();
+  return results;
+}
+
+// Ami links a batch item to existing inventory, or creates it. Either way: stock is added,
+// the name is remembered (future batches auto-link), and any identical waiting rows are swept in too.
+async function resolveUnmatchedBatch(env, params, ctx, who) {
+  const id = Number(params.get("id"));
+  const row = await env.DB.prepare("SELECT * FROM unmatched_batch WHERE id = ? AND status = 'pending'").bind(id).first();
+  if (!row) return { ok: false, error: "Already handled or not found" };
+  const choice = params.get("choice");
+  const now = new Date().toISOString();
+
+  if (choice === "ignore") {
+    await env.DB.prepare("UPDATE unmatched_batch SET status = 'ignored', resolution = 'Skipped', resolved_at = ? WHERE id = ?").bind(now, id).run();
+    return { ok: true };
+  }
+
+  let target = null, how = "Linked";
+  if (choice === "link") {
+    target = await env.DB.prepare("SELECT * FROM items WHERE id = ? AND archived = 0 AND is_unsorted = 0")
+      .bind(Number(params.get("item_id")) || 0).first();
+    if (!target) return { ok: false, error: "Pick an item to link to" };
+  } else if (choice === "create") {
+    const name = (params.get("name") || row.item_name).trim().replace(/\s+/g, " ");
+    if (!name) return { ok: false, error: "Name required" };
+    const group = await canonGroup(env, params.get("item_group"));
+    const crocheter = (params.get("crocheter") || row.crocheter || "Amioki").trim();
+    try {
+      const ins = await env.DB.prepare(
+        "INSERT INTO items (name, category, item_group, crocheter, on_hand, price, updated_at) VALUES (?, '', ?, ?, 0, ?, ?)"
+      ).bind(name, group, crocheter, Math.max(0, Number(params.get("price")) || 0), now).run();
+      target = { id: ins.meta.last_row_id, name };
+      how = "Created";
+    } catch (err) {
+      if (String(err.message).includes("UNIQUE")) return { ok: false, error: `"${name}" already exists — use Link instead` };
+      throw err;
+    }
+  } else {
+    return { ok: false, error: "Unknown choice" };
+  }
+
+  const { results: same } = await env.DB.prepare(
+    "SELECT * FROM unmatched_batch WHERE status = 'pending' AND (id = ? OR name_norm = ?)"
+  ).bind(id, row.name_norm).all();
+  let applied = 0;
+  for (const r of same) {
+    await addStockTo(env, target.id, r.qty, r.item_name,
+      `${r.id === id ? how : "Auto-linked"} from unmatched ${r.source}${r.log_id ? " #" + r.log_id : ""}`);
+    await env.DB.prepare("UPDATE unmatched_batch SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ?")
+      .bind(r.id === id ? how : "Auto-linked", now, r.id).run();
+    applied += r.qty;
+  }
+  await saveAlias(env, row.item_name, target.id);
+  ctx.waitUntil(auditLog(env, { action: "resolve_unmatched_batch", item: target.name, qty: applied,
+    note: `"${row.item_name}" → ${target.name} (${how}, ${same.length} row${same.length === 1 ? "" : "s"}) by ${who}` }));
+  return { ok: true, target: target.name, applied, swept: same.length - 1 };
+}
+
+// What the contractor's "add item" list shows: their inventory is the source of truth.
+// Contract items + piece-rate items are matched onto it strictly; anything else is flagged "not in inventory".
+async function getBatchPicker(env, who) {
+  const role = ROLES[who];
+  const aliases = await loadAliases(env);
+  const { results: all } = await env.DB.prepare(
+    "SELECT id, name, item_group, crocheter FROM items WHERE archived = 0 AND is_unsorted = 0"
+  ).all();
+  const mine = role.filter ? all.filter(r => r.crocheter === role.filter) : all;
+  const groups = groupsOf(mine);
+  const entries = new Map();
+  const add = e => { const k = normalizeName(e.item_name); if (k && !entries.has(k)) entries.set(k, e); };
+  const link = name => {
+    const n = normalizeName(name);
+    for (const g of groups.values()) if (g.norm === n) return { inv_item_id: null, group: g.name, linked: true };
+    let hit = mine.find(r => normalizeName(r.name) === n);
+    if (!hit && aliases.get(n)) hit = mine.find(r => r.id === aliases.get(n));
+    return hit ? { inv_item_id: hit.id, group: null, linked: true } : { inv_item_id: null, group: null, linked: false };
+  };
+
+  const contracts = await getMyActiveContracts(env, who);
+  for (const c of contracts) for (const i of c.items || []) {
+    const remaining = i.qty_needed - i.qty_delivered;
+    if (remaining <= 0) continue;
+    add({ item_name: i.item_name, piece_rate: i.piece_rate || 0, is_contract: true, contract_item_id: i.id,
+          remaining, tag: `contract · ${remaining} left`, master_note: i.color_notes || "", ...link(i.item_name) });
+  }
+  const rates = await getPieceRates(env, role.label);
+  for (const r of rates) {
+    add({ item_name: r.item_name, piece_rate: r.total_rate || 0, is_contract: false, contract_item_id: null,
+          remaining: null, tag: `$${(r.total_rate || 0).toFixed(2)}/ea`, master_note: "", ...link(r.item_name) });
+  }
+  const rateFor = name => { const n = normalizeName(name); const r = rates.find(x => normalizeName(x.item_name) === n); return r ? (r.total_rate || 0) : 0; };
+  for (const g of groups.values()) {
+    add({ item_name: g.name, piece_rate: rateFor(g.name), is_contract: false, contract_item_id: null, remaining: null,
+          tag: "group · pick a color", master_note: "", inv_item_id: null, group: g.name, linked: true });
+  }
+  for (const it of mine) {
+    if ((it.item_group || "").trim()) continue;   // colors are chosen inside their group's entry
+    add({ item_name: it.name, piece_rate: rateFor(it.name), is_contract: false, contract_item_id: null, remaining: null,
+          tag: rateFor(it.name) ? `$${rateFor(it.name).toFixed(2)}/ea` : "in inventory", master_note: "", inv_item_id: it.id, group: null, linked: true });
+  }
+  return [...entries.values()].sort((a, b) => (b.is_contract - a.is_contract) || a.item_name.localeCompare(b.item_name));
 }
 
 // Find "Group (Color)" or create it (copying price/cost/category from a sibling color)
@@ -1677,15 +1848,25 @@ async function logProduction(env, params, who, ctx) {
   // active contracts. Prefers a match that still has remaining qty needed
   // (so a completed contract's item doesn't get credited over an open one);
   // falls back to any name match if nothing has remaining need.
-  function findContractItem(itemName) {
-    const lname = itemName.toLowerCase();
-    const matches = contractItems.filter(ci =>
-      ci.item_name.toLowerCase().includes(lname) || lname.includes(ci.item_name.toLowerCase())
-    );
+  // Trust the contract item the crocheter picked (validated against HER contracts); otherwise
+  // exact-name only. (Substring matching used to credit "Bee" to "Mini Bee" etc.)
+  function findContractItem(item) {
+    const cid = Number(item.contract_item_id) || 0;
+    if (cid) { const ci = contractItems.find(c => c.id === cid); if (ci) return ci; }
+    const n = normalizeName(item.item_name);
+    const matches = contractItems.filter(ci => normalizeName(ci.item_name) === n);
     if (!matches.length) return null;
     const withRemaining = matches.find(ci => (ci.qty_needed - ci.qty_delivered) > 0);
     return withRemaining || matches[0];
   }
+
+  // Inventory the crocheter is allowed to link to (her own items), for exact linking at log time
+  const aliasMap = await loadAliases(env);
+  const { results: invPool } = await env.DB.prepare(
+    "SELECT id, name, item_group, crocheter FROM items WHERE archived = 0 AND is_unsorted = 0"
+  ).all();
+  const myPool = role?.filter ? invPool.filter(r => r.crocheter === role.filter) : invPool;
+  const myGroupNames = [...groupsOf(myPool).values()];
 
   let payEstimated = 0;
   const enrichedItems = [];
@@ -1722,7 +1903,15 @@ async function logProduction(env, params, who, ctx) {
         if (bestRate) rate = bestRate;
       }
     }
-    const contractItem = findContractItem(item.item_name);
+    const contractItem = findContractItem(item);
+    // Link to inventory by id (what she picked), else exact name/alias. No guessing.
+    let invItemId = null;
+    const pickedId = Number(item.inv_item_id) || 0;
+    if (pickedId && myPool.some(r => r.id === pickedId)) invItemId = pickedId;
+    else {
+      const pv = previewStockTarget(myPool, aliasMap, myGroupNames, item.item_name, null);
+      if (pv.kind === "item") invItemId = pv.item.id;
+    }
     const contractRate = contractItem?.piece_rate || 0;
     const pieceRate = rate?.total_rate || contractRate || 0;
     payEstimated += pieceRate * qty;
@@ -1731,6 +1920,7 @@ async function logProduction(env, params, who, ctx) {
       qty_logged:       qty,
       is_contract:      contractItem ? 1 : (item.is_contract === false ? 0 : 1),
       contract_item_id: contractItem?.id || null,
+      inv_item_id:      invItemId,
       piece_rate:       pieceRate,
       color_notes:      item.color_notes || "",
       status:           "pending"
@@ -1745,10 +1935,10 @@ async function logProduction(env, params, who, ctx) {
 
   for (const item of enrichedItems) {
     await env.DB.prepare(
-      `INSERT INTO production_items (log_id, item_name, qty_logged, is_contract, contract_item_id, piece_rate, color_notes, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`
+      `INSERT INTO production_items (log_id, item_name, qty_logged, is_contract, contract_item_id, inv_item_id, piece_rate, color_notes, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
     ).bind(logId, item.item_name, item.qty_logged, item.is_contract,
-      item.contract_item_id, item.piece_rate, item.color_notes).run();
+      item.contract_item_id, item.inv_item_id, item.piece_rate, item.color_notes).run();
   }
 
   ctx.waitUntil(auditLog(env, {
@@ -1783,10 +1973,21 @@ async function getAllPendingBatches(env) {
      LEFT JOIN contracts c ON pl.contract_id = c.id
      ORDER BY pl.created_at DESC`
   ).all();
+  const { results: pool } = await env.DB.prepare(
+    "SELECT id, name, item_group FROM items WHERE archived = 0 AND is_unsorted = 0"
+  ).all();
+  const aliases = await loadAliases(env);
+  const groupNames = [...groupsOf(pool).values()];
   for (const log of logs) {
     const { results: items } = await env.DB.prepare(
       "SELECT * FROM production_items WHERE log_id = ?"
     ).bind(log.id).all();
+    // Tell the approval screen where each line will land (so unlinked ones can be flagged)
+    items.forEach(it => {
+      const pv = previewStockTarget(pool, aliases, groupNames, it.item_name, it.inv_item_id);
+      it.link = pv.kind === "item" ? { state: "linked", item_id: pv.item.id, item_name: pv.item.name, via: pv.via }
+              : pv.kind === "group" ? { state: "group", group: pv.group } : { state: "unmatched" };
+    });
     log.items = items;
     const qc = await env.DB.prepare(
       "SELECT * FROM qc_submissions WHERE log_id = ?"
@@ -1824,6 +2025,8 @@ async function approveBatch(env, params, ctx) {
   const matchPool = allActive.filter(r => !r.is_unsorted);
   const groupMap = groupsOf(matchPool);
   const groupNames = [...groupMap.values()];
+  const aliasMap = await loadAliases(env);
+  let unmatchedCount = 0;
   const crocheterKey = (ROLES[log.crocheter] && ROLES[log.crocheter].filter) || log.crocheter_name || "Amioki";
   let unsortedCount = 0;
 
@@ -1837,6 +2040,10 @@ async function approveBatch(env, params, ctx) {
     const adjPct      = Number(d.adjustment_pct) || (status === "rejected" ? 0 : 100);
     const qtyApproved = Number(d.qty_approved) || 0;
     const reason      = d.rejection_reason || "";
+
+    // Was this line already applied to stock by an earlier approval? (re-approving a partial batch must not double-add)
+    const prevRow = await env.DB.prepare("SELECT status FROM production_items WHERE id = ? AND log_id = ?").bind(itemId, logId).first();
+    const alreadyApplied = !!prevRow && (prevRow.status === "approved" || prevRow.status === "partial");
 
     await env.DB.prepare(
       `UPDATE production_items SET status = ?, adjustment_pct = ?, qty_approved = ?,
@@ -1852,6 +2059,8 @@ async function approveBatch(env, params, ctx) {
 
     const qtyToAdd = qtyApproved || item.qty_logged;
     payApproved += (item.piece_rate || 0) * qtyToAdd * (adjPct / 100);
+
+    if (alreadyApplied) continue;   // pay is counted above; stock/contract/delivery were applied last time
 
     // Where does this stock go?
     //   1. Ami picked a color on the approval screen (existing / brand new / unsorted)
@@ -1875,32 +2084,19 @@ async function approveBatch(env, params, ctx) {
         }
       }
     }
-    if (!invItem) invItem = matchPool.find(r => normalizeName(r.name) === normTarget) || null;
     if (!invItem) {
-      const gHit = groupForName(normTarget, groupNames);
-      if (gHit) {
-        invItem = await getUnsortedPile(env, gHit.name, crocheterKey);
-        routedNote = ` → unsorted (logged "${item.item_name}")`; unsortedCount += qtyToAdd;
+      // picked at log time → exact name → alias → group's unsorted pile. No fuzzy guessing.
+      const res = await resolveStockTarget(env, { pool: matchPool, aliases: aliasMap, name: item.item_name,
+                                                  linkedId: item.inv_item_id, crocheter: crocheterKey });
+      if (res) {
+        invItem = res.item; routedNote = res.note;
+        if (res.pile) unsortedCount += qtyToAdd;
       }
-    }
-
-    if (!invItem) {
-      const sqWords = normTarget.split(/\s+/).filter(Boolean);
-      let bestScore = 0;
-      for (const r of matchPool) {
-        const dbNorm  = normalizeName(r.name);
-        const dbWords = dbNorm.split(/\s+/).filter(Boolean);
-        const sqSet   = new Set(sqWords);
-        const dbSet   = new Set(dbWords);
-        const intersect = [...sqSet].filter(w => dbSet.has(w)).length;
-        const union     = new Set([...sqSet, ...dbSet]).size;
-        const jaccard   = intersect / union;
-        const containment = (dbNorm.includes(normTarget) || normTarget.includes(dbNorm)) ? 0.2 : 0;
-        const score = jaccard + containment;
-        const minWordsRequired = sqWords.length === 1 ? 1 : 2;
-        if (intersect < minWordsRequired) continue;
-        if (score > bestScore && score >= 0.5) { bestScore = score; invItem = r; }
-      }
+    } else if (d.inv_item_id && !groupForName(normTarget, groupNames) &&
+               previewStockTarget(matchPool, aliasMap, groupNames, item.item_name, null).kind === "none") {
+      // Ami hand-picked an item for a name we didn't know → remember it for next time
+      await saveAlias(env, item.item_name, invItem.id);
+      aliasMap.set(normTarget, invItem.id);
     }
 
     if (invItem) {
@@ -1913,10 +2109,14 @@ async function approveBatch(env, params, ctx) {
         ).bind(invItem.id, item.item_name, qtyToAdd, `Approved batch #${logId}${routedNote}`)
       ]);
     } else {
+      // Not in inventory → park it in the Unmatched list (stock is added when Ami links/creates it)
+      await queueUnmatched(env, { source: "batch", logId, prodItemId: item.id, name: item.item_name, qty: qtyToAdd,
+        crocheter: crocheterKey, crocheterName: log.crocheter_name, note: `Batch #${logId}` });
+      unmatchedCount++;
       ctx.waitUntil(auditLog(env, {
-        action: "batch_approve_no_inv_match",
+        action: "batch_approve_unmatched",
         item: item.item_name, qty: qtyToAdd,
-        note: `Batch #${logId}: no inventory item matched "${item.item_name}" — stock NOT updated`
+        note: `Batch #${logId}: "${item.item_name}" isn't in inventory — waiting in Unmatched`
       }));
     }
 
@@ -1949,7 +2149,7 @@ async function approveBatch(env, params, ctx) {
     note: `Batch #${logId} ${newStatus}. Pay: $${payApproved.toFixed(2)}`
   }));
 
-  return { ok: true, status: newStatus, payApproved: payApproved.toFixed(2), unsorted: unsortedCount };
+  return { ok: true, status: newStatus, payApproved: payApproved.toFixed(2), unsorted: unsortedCount, unmatched: unmatchedCount };
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -2031,30 +2231,18 @@ async function manualDelivery(env, params, ctx) {
 
   const updateInventory = params.get("update_inventory") !== "0";
 
-  // Exact match first, then Jaccard fuzzy — never first-word-only LIKE
-  const normTarget = (ci.item_name || "").toLowerCase().trim();
+  // Exact name / alias / group pile — never fuzzy. Unknown names wait in Unmatched.
   const { results: allActiveItems } = await env.DB.prepare(
     "SELECT id, on_hand, name, item_group FROM items WHERE archived = 0 AND is_unsorted = 0"
   ).all();
-  let invItem = allActiveItems.find(r => r.name.toLowerCase().trim() === normTarget) || null;
-  // Group-aware: "Jellyfish" with no color goes to the group's unsorted pile instead of a random color
-  if (!invItem) invItem = await routeByName(env, allActiveItems, ci.item_name,
-    (ROLES[ci.crocheter] && ROLES[ci.crocheter].filter) || ci.crocheter_name || "Amioki");
-  if (!invItem) {
-    const sqWords = normTarget.split(/\s+/).filter(Boolean);
-    let bestScore = 0;
-    for (const r of allActiveItems) {
-      const dbNorm  = r.name.toLowerCase().trim();
-      const dbWords = dbNorm.split(/\s+/).filter(Boolean);
-      const intersect = sqWords.filter(w => new Set(dbWords).has(w)).length;
-      const union     = new Set([...sqWords, ...dbWords]).size;
-      const jaccard   = intersect / union;
-      const contain   = (dbNorm.includes(normTarget) || normTarget.includes(dbNorm)) ? 0.2 : 0;
-      const score     = jaccard + contain;
-      const minW      = sqWords.length === 1 ? 1 : 2;
-      if (intersect < minW) continue;
-      if (score > bestScore && score >= 0.5) { bestScore = score; invItem = r; }
-    }
+  const crocheterKey = (ROLES[ci.crocheter] && ROLES[ci.crocheter].filter) || ci.crocheter_name || "Amioki";
+  const res = updateInventory
+    ? await resolveStockTarget(env, { pool: allActiveItems, aliases: await loadAliases(env), name: ci.item_name, crocheter: crocheterKey })
+    : null;
+  const invItem = res ? res.item : null;
+  if (updateInventory && !invItem) {
+    await queueUnmatched(env, { source: "manual", logId: null, name: ci.item_name, qty,
+      crocheter: crocheterKey, crocheterName: ci.crocheter_name, note: `Manual delivery — Contract #${ci.cid}` });
   }
 
   if (invItem && updateInventory) {
@@ -2342,6 +2530,7 @@ async function deleteBatch(env, params, ctx) {
   const log = await env.DB.prepare("SELECT * FROM production_logs WHERE id = ?").bind(logId).first();
   if (!log) return { ok: false, error: "Batch not found" };
   await env.DB.prepare("DELETE FROM qc_submissions WHERE log_id = ?").bind(logId).run();
+  await env.DB.prepare("DELETE FROM unmatched_batch WHERE log_id = ? AND source = 'batch' AND status = 'pending'").bind(logId).run();
   await env.DB.prepare("DELETE FROM production_items WHERE log_id = ?").bind(logId).run();
   await env.DB.prepare("DELETE FROM production_logs WHERE id = ?").bind(logId).run();
   ctx.waitUntil(auditLog(env, {
@@ -2520,30 +2709,11 @@ async function logAmiGoalBatch(env, params, who, ctx) {
     totalQty += qtyDone;
 
     // ── AUTO-UPDATE INVENTORY (no approval needed for Ami) ──
-    const normTarget = goalItem.item_name.toLowerCase().trim();
     const { results: allActive } = await env.DB.prepare(
       "SELECT id, on_hand, name, item_group FROM items WHERE archived = 0 AND is_unsorted = 0"
     ).all();
-
-    let invItem = allActive.find(r => r.name.toLowerCase().trim() === normTarget) || null;
-    if (!invItem) invItem = await routeByName(env, allActive, goalItem.item_name, "Amioki");
-
-    if (!invItem) {
-      const sqWords = normTarget.split(/\s+/).filter(Boolean);
-      let bestScore = 0;
-      for (const r of allActive) {
-        const dbNorm  = r.name.toLowerCase().trim();
-        const dbWords = dbNorm.split(/\s+/).filter(Boolean);
-        const intersect = sqWords.filter(w => new Set(dbWords).has(w)).length;
-        const union     = new Set([...sqWords, ...dbWords]).size;
-        const jaccard   = intersect / union;
-        const contain   = (dbNorm.includes(normTarget) || normTarget.includes(dbNorm)) ? 0.2 : 0;
-        const score     = jaccard + contain;
-        const minW      = sqWords.length === 1 ? 1 : 2;
-        if (intersect < minW) continue;
-        if (score > bestScore && score >= 0.5) { bestScore = score; invItem = r; }
-      }
-    }
+    const goalRes = await resolveStockTarget(env, { pool: allActive, aliases: await loadAliases(env), name: goalItem.item_name, crocheter: "Amioki" });
+    const invItem = goalRes ? goalRes.item : null;
 
     if (invItem) {
       const newQty = invItem.on_hand + qtyDone;
@@ -2556,6 +2726,8 @@ async function logAmiGoalBatch(env, params, who, ctx) {
       ]);
       invUpdated++;
     } else {
+      await queueUnmatched(env, { source: "goal", logId: null, name: goalItem.item_name, qty: qtyDone,
+        crocheter: "Amioki", crocheterName: "Ami", note: `Ami goal: ${goal.name}` });
       ctx.waitUntil(auditLog(env, {
         action: "ami_goal_no_inv_match", item: goalItem.item_name, qty: qtyDone,
         note: `Goal "${goal.name}": no inventory match for "${goalItem.item_name}"`
