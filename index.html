@@ -120,6 +120,29 @@ input,select,textarea{font-family:inherit;font-size:15px}
 .gallery-card .edit-overlay{position:absolute;top:8px;right:8px}
 @media(min-width:480px){.gallery-grid{grid-template-columns:repeat(3,1fr)}}
 @media(min-width:700px){.gallery-grid{grid-template-columns:repeat(4,1fr)}}
+
+/* ITEM GROUPS (variants rolled up under one name, e.g. Jellyfish) */
+.group-card{background:linear-gradient(135deg,var(--pink-50),white);border-radius:16px;padding:13px 14px;box-shadow:var(--shadow);border:2px solid var(--pink-200);display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;user-select:none;transition:transform .15s}
+.group-card:active{transform:scale(.98)}
+.group-card.ok{border-left:5px solid #6BCF7F}.group-card.low{border-left:5px solid #FFC75F}.group-card.out{border-left:5px solid #FF7676}
+.group-card .g-title{font-weight:700;color:var(--ink);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.group-card .g-sub{display:flex;gap:7px;font-size:11px;color:var(--soft);flex-wrap:wrap;margin-top:2px}
+.group-card .g-total{font-family:'Comfortaa',sans-serif;font-weight:700;font-size:22px;color:var(--ink);line-height:1;text-align:right}
+.group-card .g-total.warn{color:#C67700}.group-card .g-total.danger{color:#C24040}
+.group-card .g-chev{font-size:12px;color:var(--mid);display:block;text-align:right;margin-top:4px}
+.group-card .g-edit{margin-right:2px}
+.group-children{display:flex;flex-direction:column;gap:7px;margin:-2px 0 4px 16px;padding-left:10px;border-left:3px solid var(--pink-200)}
+.group-children .item-card{padding:10px 12px;border-radius:13px}
+.gallery-grid .group-card{grid-column:1/-1}
+.gallery-card.variant{background:var(--pink-50);border-color:var(--pink-200)}
+.grp-list{max-height:34vh;overflow-y:auto;border:2px solid var(--pink-100);border-radius:12px;padding:6px;margin-bottom:10px;background:var(--pink-50)}
+.grp-row{display:flex;align-items:center;gap:10px;padding:8px 8px;border-radius:9px;font-size:13px;color:var(--ink);cursor:pointer}
+.grp-row:hover{background:white}
+.grp-row input{width:18px;height:18px;flex-shrink:0}
+.grp-row .grp-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grp-row .grp-tag{font-size:10px;color:var(--mid);background:var(--lavender);border-radius:8px;padding:2px 7px;white-space:nowrap}
+.grp-tools{display:flex;gap:8px;margin-bottom:8px}
+.grp-tools button{flex:1;padding:8px;border-radius:10px;background:white;border:2px solid var(--pink-100);color:var(--mid);font-size:12px;font-weight:600}
 .loading,.empty{text-align:center;padding:50px 20px;color:var(--mid);font-size:13px}
 .loading::before{content:"✿";display:block;font-size:32px;color:var(--pink-300);margin-bottom:12px;animation:spin 2s linear infinite}
 .empty::before{content:"🌸";display:block;font-size:32px;margin-bottom:12px}
@@ -304,6 +327,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <div class="search-row">
         <input type="text" class="search-input" id="searchInput" placeholder="🔍 Search items...">
         <button class="icon-btn" id="refreshBtn">↻</button>
+        <button class="icon-btn master-only" id="groupBtn" title="Group items (e.g. all Jellyfish colors)" style="display:none">🗂️</button>
         <button class="icon-btn" id="viewToggleBtn" title="Toggle view">☰</button>
       </div>
       <div class="filter-bar">
@@ -654,12 +678,36 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <div class="field"><label>Cost ($)</label><input type="number" id="fCost" min="0" step="0.01" value="0"></div>
     </div>
     <div class="field"><label>Category</label><input type="text" id="fCategory" placeholder="e.g. Regular, Limited Edition, Keychain"></div>
+    <div class="field"><label>Group (optional)</label><input type="text" id="fGroup" list="groupNames" placeholder="e.g. Jellyfish — rolls colors into one total"></div>
     <div class="field"><label>Square Catalog ID (optional)</label><input type="text" id="fSquareId" placeholder="Auto-fills on first match"></div>
     <div class="modal-btns">
       <button class="btn btn-danger" id="btnArchive" style="display:none">Archive</button>
       <button class="btn btn-danger" id="btnDelete" style="display:none">Delete</button>
       <button class="btn btn-ghost" id="btnCancel">Cancel</button>
       <button class="btn btn-primary" id="btnSave">Save ✿</button>
+    </div>
+  </div>
+</div>
+
+<datalist id="groupNames"></datalist>
+
+<!-- GROUP ITEMS MODAL -->
+<div class="modal-back" id="groupModal">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <h2 class="modal-title" id="groupModalTitle">Group Items 🗂️</h2>
+    <p style="text-align:center;color:var(--mid);font-size:12px;margin-bottom:14px">Each color keeps its own count. The group shows one combined total.</p>
+    <div class="field"><label>Group name</label><input type="text" id="gName" list="groupNames" placeholder="e.g. Jellyfish" autocomplete="off"></div>
+    <div class="field"><label>Find items</label><input type="text" id="gFind" placeholder="Defaults to the group name" autocomplete="off"></div>
+    <div class="grp-tools">
+      <button type="button" id="gSelectShown">Select all shown</button>
+      <button type="button" id="gClear">Clear checks</button>
+    </div>
+    <div class="grp-list" id="gList"></div>
+    <div class="modal-btns" style="flex-wrap:wrap">
+      <button class="btn btn-danger" id="gUngroup">Remove checked from group</button>
+      <button class="btn btn-ghost" id="gCancel">Cancel</button>
+      <button class="btn btn-primary" id="gSave">Save Group ✿</button>
     </div>
   </div>
 </div>
@@ -704,6 +752,13 @@ const $ = id => document.getElementById(id);
 let selectedRole = null, token = null, canEdit = false, isMaster = false;
 let allItems = [], currentFilter = "all", currentSearch = "", currentTab = "inventory", currentCrocheter = "all";
 let viewMode = localStorage.getItem("amioki_view") || "list"; // "list" | "gallery"
+
+// Item groups (declared up here so nothing touches them before they exist)
+const groupKey = g => (g || "").trim().toLowerCase();
+const STATUS_RANK = { out: 0, low: 1, ok: 2 };
+let expandedGroups = new Set();
+try { expandedGroups = new Set(JSON.parse(localStorage.getItem("amioki_open_groups") || "[]")); } catch (e) {}
+const autoCollapsed = new Set();   // groups the user closed while a search/filter had them auto-open
 
 // Session restore
 const saved = localStorage.getItem("amioki_v3_session");
@@ -803,11 +858,11 @@ $("viewToggleBtn").addEventListener("click", () => {
   $("viewToggleBtn").textContent = viewMode === "list" ? "☰" : "⊞";
   renderItems();
 });
-$("searchInput").addEventListener("input", e => { currentSearch = e.target.value.toLowerCase(); renderItems(); });
+$("searchInput").addEventListener("input", e => { currentSearch = e.target.value.toLowerCase(); autoCollapsed.clear(); renderItems(); });
 document.querySelectorAll(".filter-chip").forEach(c => {
   c.addEventListener("click", () => {
     document.querySelectorAll(".filter-chip").forEach(x => x.classList.remove("active"));
-    c.classList.add("active"); currentFilter = c.dataset.filter; renderItems();
+    c.classList.add("active"); currentFilter = c.dataset.filter; autoCollapsed.clear(); renderItems();
   });
 });
 document.querySelectorAll(".croch-chip").forEach(c => {
@@ -823,6 +878,7 @@ async function loadAll() {
     const [inv, stats] = await Promise.all([api("getInventory"), api("getStats")]);
     if (!inv.ok) throw new Error(inv.error || "Load failed");
     allItems = inv.items || [];
+    refreshGroupNames();
     renderStats(stats.stats || {});
     renderItems();
     if (isMaster) updateUnmatchedBadge();
@@ -1179,42 +1235,41 @@ function renderStats(stats) {
 
 function renderItems() {
   const list = $("itemsList");
-  let filtered = allItems.filter(i => {
-    if (currentSearch && !i.name.toLowerCase().includes(currentSearch)) return false;
-    const st = stockStatus(i);
-    if (currentFilter !== "all" && st !== currentFilter) return false;
-    if (currentCrocheter !== "all" && i.crocheter !== currentCrocheter) return false;
-    return true;
-  });
-  filtered.sort((a, b) => {
-    const d = ({ out: 0, low: 1, ok: 2 }[stockStatus(a)]) - ({ out: 0, low: 1, ok: 2 }[stockStatus(b)]);
-    return d || a.name.localeCompare(b.name);
-  });
-  if (!filtered.length) { list.innerHTML = '<div class="empty">No items match ✿</div>'; return; }
 
-  if (viewMode === "gallery") {
-    list.className = "gallery-grid";
-    list.innerHTML = filtered.map(i => {
-      const st = stockStatus(i);
-      const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
-      return `<div class="gallery-card ${st}" data-id="${i.id}">
-        ${isMaster ? `<button class="act-btn edit edit-overlay" data-act="edit" style="width:24px;height:24px;font-size:11px">✎</button>` : ""}
-        <div class="g-cat">${esc(i.category || "—")}</div>
-        <div class="g-name">${esc(i.name)}</div>
-        <div class="g-qty ${qc}">${i.on_hand}</div>
-        ${i.min_stock > 0 ? `<div style="font-size:10px;color:var(--soft)">min ${i.min_stock}</div>` : ""}
-        <div class="g-actions">
-          ${isMaster ? `<button class="act-btn" data-act="dec" ${i.on_hand <= 0 ? "disabled" : ""}>−</button>
-          <button class="act-btn" data-act="inc">+</button>` : ""}
-        </div>
-      </div>`;
-    }).join("");
-  } else {
-    list.className = "items-list";
-    list.innerHTML = filtered.map(i => {
-      const st = stockStatus(i);
-      const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
-      return `<div class="item-card ${st}" data-id="${i.id}">
+  // Everything in scope for the crocheter chip. Group totals use ALL variants in scope
+  // (not just the ones matching the search/status filter) so the number is always the real total.
+  const scoped = allItems.filter(i => currentCrocheter === "all" || i.crocheter === currentCrocheter);
+  const groups = new Map();
+  scoped.forEach(i => {
+    const k = groupKey(i.item_group); if (!k) return;
+    if (!groups.has(k)) groups.set(k, { key: k, name: i.item_group.trim(), members: [] });
+    groups.get(k).members.push(i);
+  });
+
+  const matchesView = (i, groupHit) => {
+    if (currentSearch && !groupHit && !i.name.toLowerCase().includes(currentSearch)) return false;
+    return currentFilter === "all" || stockStatus(i) === currentFilter;
+  };
+  const byStatusThenName = (a, b) => (STATUS_RANK[stockStatus(a)] - STATUS_RANK[stockStatus(b)]) || a.name.localeCompare(b.name);
+
+  const entries = [];
+  scoped.forEach(i => {
+    if (!groupKey(i.item_group) && matchesView(i, false))
+      entries.push({ type: "item", item: i, status: stockStatus(i), label: i.name });
+  });
+  groups.forEach(g => {
+    const groupHit = !!currentSearch && g.name.toLowerCase().includes(currentSearch);
+    const shown = g.members.filter(m => matchesView(m, groupHit)).sort(byStatusThenName);
+    if (!shown.length) return;
+    entries.push({ type: "group", group: g, shown, status: groupStatus(g.members), label: g.name });
+  });
+  entries.sort((a, b) => (STATUS_RANK[a.status] - STATUS_RANK[b.status]) || a.label.localeCompare(b.label));
+  if (!entries.length) { list.innerHTML = '<div class="empty">No items match ✿</div>'; return; }
+
+  const itemCardHtml = i => {
+    const st = stockStatus(i);
+    const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
+    return `<div class="item-card ${st}" data-id="${i.id}">
         <div class="item-info">
           <div class="item-name">${esc(i.name)}</div>
           <div class="item-meta">
@@ -1233,8 +1288,73 @@ function renderItems() {
           </div>
         </div>
       </div>`;
+  };
+
+  const galleryCardHtml = (i, isVariant) => {
+    const st = stockStatus(i);
+    const qc = st === "out" ? "danger" : st === "low" ? "warn" : "";
+    return `<div class="gallery-card ${st}${isVariant ? " variant" : ""}" data-id="${i.id}">
+        ${isMaster ? `<button class="act-btn edit edit-overlay" data-act="edit" style="width:24px;height:24px;font-size:11px">✎</button>` : ""}
+        <div class="g-cat">${esc(i.category || "—")}</div>
+        <div class="g-name">${esc(i.name)}</div>
+        <div class="g-qty ${qc}">${i.on_hand}</div>
+        ${i.min_stock > 0 ? `<div style="font-size:10px;color:var(--soft)">min ${i.min_stock}</div>` : ""}
+        <div class="g-actions">
+          ${isMaster ? `<button class="act-btn" data-act="dec" ${i.on_hand <= 0 ? "disabled" : ""}>−</button>
+          <button class="act-btn" data-act="inc">+</button>` : ""}
+        </div>
+      </div>`;
+  };
+
+  const groupHeadHtml = (e, open) => {
+    const g = e.group, members = g.members;
+    const total = members.reduce((s, m) => s + m.on_hand, 0);
+    const outN = members.filter(m => stockStatus(m) === "out").length;
+    const lowN = members.filter(m => stockStatus(m) === "low").length;
+    const qc = e.status === "out" ? "danger" : e.status === "low" ? "warn" : "";
+    return `<div class="group-card ${e.status}" data-group="${esc(g.key)}">
+        <div class="item-info">
+          <div class="g-title">🗂️ ${esc(g.name)}</div>
+          <div class="g-sub">
+            <span>${members.length} variant${members.length === 1 ? "" : "s"}</span>
+            ${outN ? `<span style="color:#C24040">${outN} out</span>` : ""}
+            ${lowN ? `<span style="color:#C67700">${lowN} low</span>` : ""}
+            ${e.shown.length < members.length ? `<span>showing ${e.shown.length} of ${members.length}</span>` : ""}
+          </div>
+        </div>
+        <div class="item-right">
+          <div class="g-total ${qc}">${total}</div>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${isMaster ? `<button class="act-btn edit g-edit" data-gedit="${esc(g.key)}" title="Edit group">✎</button>` : ""}
+            <span class="g-chev">${open ? "▾ hide" : "▸ show"}</span>
+          </div>
+        </div>
+      </div>`;
+  };
+
+  if (viewMode === "gallery") {
+    list.className = "gallery-grid";
+    list.innerHTML = entries.map(e => {
+      if (e.type === "item") return galleryCardHtml(e.item, false);
+      const open = isGroupOpen(e.group.key);
+      return groupHeadHtml(e, open) + (open ? e.shown.map(m => galleryCardHtml(m, true)).join("") : "");
+    }).join("");
+  } else {
+    list.className = "items-list";
+    list.innerHTML = entries.map(e => {
+      if (e.type === "item") return itemCardHtml(e.item);
+      const open = isGroupOpen(e.group.key);
+      return groupHeadHtml(e, open) + (open ? `<div class="group-children">${e.shown.map(itemCardHtml).join("")}</div>` : "");
     }).join("");
   }
+
+  // Group headers: tap to show/hide the variants
+  list.querySelectorAll("[data-group]").forEach(h => {
+    h.addEventListener("click", () => toggleGroup(h.dataset.group));
+  });
+  list.querySelectorAll("[data-gedit]").forEach(b => {
+    b.addEventListener("click", e => { e.stopPropagation(); openGroupModal(b.dataset.gedit); });
+  });
 
   // Bind buttons (same for both views)
   list.querySelectorAll("[data-id]").forEach(card => {
@@ -1256,6 +1376,110 @@ function renderItems() {
     });
   });
 }
+
+// ── ITEM GROUPS ──────────────────────────────────────────
+// Variants (e.g. each Jellyfish color) keep their own on_hand. A group is just a label
+// on them; the group card shows the sum, so a sale or an approved batch on any color
+// moves the group total automatically.
+function groupStatus(members) {
+  const total = members.reduce((s, m) => s + m.on_hand, 0);
+  const minTotal = members.reduce((s, m) => s + (m.min_stock || 0), 0);
+  if (total <= 0) return "out";
+  if (minTotal > 0 && total < minTotal) return "low";
+  return "ok";
+}
+
+// While searching or status-filtering, groups open on their own (you want to see the matches);
+// tapping then collapses them. Otherwise a tap opens/closes and the choice is remembered.
+const autoOpenGroups = () => !!currentSearch || currentFilter !== "all";
+function isGroupOpen(k) { return autoOpenGroups() ? !autoCollapsed.has(k) : expandedGroups.has(k); }
+function toggleGroup(k) {
+  if (autoOpenGroups()) { autoCollapsed.has(k) ? autoCollapsed.delete(k) : autoCollapsed.add(k); }
+  else { expandedGroups.has(k) ? expandedGroups.delete(k) : expandedGroups.add(k); saveOpenGroups(); }
+  renderItems();
+}
+function saveOpenGroups() {
+  try { localStorage.setItem("amioki_open_groups", JSON.stringify([...expandedGroups])); } catch (e) {}
+}
+function refreshGroupNames() {
+  const seen = new Map();
+  allItems.forEach(i => { const k = groupKey(i.item_group); if (k && !seen.has(k)) seen.set(k, i.item_group.trim()); });
+  $("groupNames").innerHTML = [...seen.values()].sort((a, b) => a.localeCompare(b))
+    .map(n => `<option value="${esc(n)}">`).join("");
+}
+
+// Group modal: name a group, check the variants that belong in it
+const gChecked = new Set();
+let gPrev = new Set();
+
+function groupListItems() {
+  const q = ($("gFind").value || $("gName").value).trim().toLowerCase();
+  return allItems
+    .filter(i => !q || i.name.toLowerCase().includes(q) || groupKey(i.item_group) === q || gChecked.has(i.id))
+    .sort((a, b) => (gChecked.has(b.id) - gChecked.has(a.id)) || a.name.localeCompare(b.name));
+}
+function renderGroupList() {
+  const rows = groupListItems();
+  $("gList").innerHTML = rows.length ? rows.map(i => `
+    <label class="grp-row">
+      <input type="checkbox" data-gid="${i.id}" ${gChecked.has(i.id) ? "checked" : ""}>
+      <span class="grp-name">${esc(i.name)}</span>
+      ${i.item_group ? `<span class="grp-tag">${esc(i.item_group)}</span>` : ""}
+    </label>`).join("") : '<div class="empty" style="padding:20px">No items match</div>';
+}
+function openGroupModal(key) {
+  gChecked.clear();
+  $("gName").value = ""; $("gFind").value = "";
+  if (key) {
+    const members = allItems.filter(i => groupKey(i.item_group) === key);
+    members.forEach(m => gChecked.add(m.id));
+    $("gName").value = members[0] ? members[0].item_group.trim() : "";
+  }
+  gPrev = new Set(gChecked);
+  $("groupModalTitle").textContent = key ? "Edit Group 🗂️" : "Group Items 🗂️";
+  renderGroupList();
+  $("groupModal").classList.add("show");
+  setTimeout(() => (key ? $("gFind") : $("gName")).focus(), 100);
+}
+function closeGroupModal() { $("groupModal").classList.remove("show"); }
+
+$("groupBtn").addEventListener("click", () => openGroupModal(null));
+$("gCancel").addEventListener("click", closeGroupModal);
+$("groupModal").addEventListener("click", e => { if (e.target.id === "groupModal") closeGroupModal(); });
+$("gName").addEventListener("input", renderGroupList);
+$("gFind").addEventListener("input", renderGroupList);
+$("gList").addEventListener("change", e => {
+  const cb = e.target.closest("[data-gid]"); if (!cb) return;
+  const id = Number(cb.dataset.gid);
+  cb.checked ? gChecked.add(id) : gChecked.delete(id);
+});
+$("gSelectShown").addEventListener("click", () => { groupListItems().forEach(i => gChecked.add(i.id)); renderGroupList(); });
+$("gClear").addEventListener("click", () => { gChecked.clear(); renderGroupList(); });
+
+$("gSave").addEventListener("click", async () => {
+  const name = $("gName").value.trim().replace(/\s+/g, " ");
+  if (!name) return toast("Give the group a name", "error");
+  if (!gChecked.size) return toast("Check at least one item", "error");
+  const dropped = [...gPrev].filter(id => !gChecked.has(id));   // unchecked members leave the group
+  $("gSave").disabled = true;
+  const r = await api("setItemGroup", { ids: [...gChecked].join(","), group: name });
+  if (r.ok && dropped.length) await api("setItemGroup", { ids: dropped.join(","), group: "" });
+  $("gSave").disabled = false;
+  if (!r.ok) return toast(r.error, "error");
+  toast(`${r.group}: ${r.updated} item${r.updated === 1 ? "" : "s"} grouped ✿`, "success");
+  expandedGroups.add(groupKey(r.group)); saveOpenGroups();
+  closeGroupModal(); loadAll();
+});
+$("gUngroup").addEventListener("click", async () => {
+  if (!gChecked.size) return toast("Check the items to remove", "error");
+  if (!confirm(`Remove ${gChecked.size} item(s) from their group? Their stock counts don't change.`)) return;
+  $("gUngroup").disabled = true;
+  const r = await api("setItemGroup", { ids: [...gChecked].join(","), group: "" });
+  $("gUngroup").disabled = false;
+  if (!r.ok) return toast(r.error, "error");
+  toast("Removed from group ✿", "success");
+  closeGroupModal(); loadAll();
+});
 
 function stockStatus(i) {
   if (i.on_hand <= 0) return "out";
@@ -1283,7 +1507,7 @@ $("btnArchive").addEventListener("click", archiveItem);
 function openAddModal() {
   $("modalTitle").textContent = "Add Item ✿"; $("fId").value = "";
   $("fName").value = ""; $("fOnHand").value = 0; $("fMinStock").value = 0;
-  $("fPrice").value = 0; $("fCost").value = 0; $("fCategory").value = ""; $("fSquareId").value = "";
+  $("fPrice").value = 0; $("fCost").value = 0; $("fCategory").value = ""; $("fGroup").value = ""; $("fSquareId").value = "";
   $("fCrocheter").value = "Amioki";
   document.querySelectorAll(".croch-pill").forEach(p => p.classList.toggle("active", p.dataset.val === "Amioki"));
   $("btnDelete").style.display = "none"; $("btnArchive").style.display = "none";
@@ -1295,7 +1519,7 @@ function openEditModal(item) {
   $("modalTitle").textContent = "Edit Item ✎"; $("fId").value = item.id;
   $("fName").value = item.name; $("fOnHand").value = item.on_hand; $("fMinStock").value = item.min_stock;
   $("fPrice").value = item.price; $("fCost").value = item.cost;
-  $("fCategory").value = item.category; $("fSquareId").value = item.square_catalog_id || "";
+  $("fCategory").value = item.category; $("fGroup").value = item.item_group || ""; $("fSquareId").value = item.square_catalog_id || "";
   $("fCrocheter").value = item.crocheter;
   document.querySelectorAll(".croch-pill").forEach(p => p.classList.toggle("active", p.dataset.val === item.crocheter));
   $("btnDelete").style.display = isMaster ? "block" : "none";
@@ -1310,7 +1534,8 @@ async function saveItem() {
   const params = {
     name: $("fName").value.trim(), on_hand: $("fOnHand").value,
     min_stock: $("fMinStock").value, price: $("fPrice").value, cost: $("fCost").value,
-    category: $("fCategory").value.trim(), crocheter: $("fCrocheter").value,
+    category: $("fCategory").value.trim(), item_group: $("fGroup").value.trim(),
+    crocheter: $("fCrocheter").value,
     square_catalog_id: $("fSquareId").value.trim()
   };
   if (!params.name) return toast("Name required", "error");
