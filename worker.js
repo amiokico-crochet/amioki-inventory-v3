@@ -15,6 +15,7 @@ const ROLES = {
   ashley: { label: "Ashley",           filter: "Ashley",  isMaster: false, canEdit: false },
   liz:    { label: "Liz",              filter: "Liz",     isMaster: false, canEdit: false },
   sydni:  { label: "Sydni",            filter: "Sydni",   isMaster: false, canEdit: false },
+  karen:  { label: "Karen",            filter: "Karen",   isMaster: false, canEdit: false },
   ami:    { label: "Ami",              filter: "Amioki",  isMaster: false, canEdit: true  },
   master: { label: "Master Dashboard", filter: null,      isMaster: true,  canEdit: true  }
 };
@@ -1369,7 +1370,7 @@ function buildMarketReport(today, rows, totalSold, crochetTotals) {
   const crocheters = [...new Set(rows.map(r => r.crocheter))];
   const crochetBreakdown = crocheters.map(c => {
     const qty = crochetTotals[c] || 0;
-    const emoji = { Ashley: "🧵", Liz: "🪡", Sydni: "🌷", Amioki: "🌸" }[c] || "✿";
+    const emoji = { Ashley: "🧵", Liz: "🪡", Sydni: "🌷", Karen: "🧶", Amioki: "🌸" }[c] || "✿";
     return `<div style="display:flex;justify-content:space-between;padding:8px 16px;border-bottom:1px solid #FFE5F0">
       <span style="font-size:14px;color:#4A2540">${emoji} ${c}</span>
       <span style="font-weight:700;color:#E91E63;font-size:14px">${qty} sold</span>

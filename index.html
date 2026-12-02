@@ -280,6 +280,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <button class="role-btn" data-role="ashley"><span class="emoji">🧵</span>Ashley</button>
       <button class="role-btn" data-role="liz"><span class="emoji">🪡</span>Liz</button>
       <button class="role-btn" data-role="sydni"><span class="emoji">🌷</span>Sydni</button>
+      <button class="role-btn" data-role="karen"><span class="emoji">🧶</span>Karen</button>
       <button class="role-btn" data-role="ami"><span class="emoji">🌸</span>Ami</button>
       <button class="role-btn role-master" data-role="master"><span class="emoji">✨</span>Master Dashboard</button>
     </div>
@@ -334,6 +335,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
         <button class="croch-chip" data-croch="Ashley">🧵 Ashley</button>
         <button class="croch-chip" data-croch="Liz">🪡 Liz</button>
         <button class="croch-chip" data-croch="Sydni">🌷 Sydni</button>
+        <button class="croch-chip" data-croch="Karen">🧶 Karen</button>
         <button class="croch-chip" data-croch="Amioki">🌸 Amioki</button>
       </div>
       <div class="items-list" id="itemsList"><div class="loading">Loading inventory...</div></div>
@@ -420,6 +422,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
               <option value="ashley">🧵 Ashley</option>
               <option value="liz">🪡 Liz</option>
               <option value="sydni">🌷 Sydni</option>
+              <option value="karen">🧶 Karen</option>
               <option value="ami">🌸 Ami</option>
             </select>
             <button class="btn btn-ghost" id="sendDigestNowBtn" style="font-size:12px;padding:7px 14px;white-space:nowrap">📤 Send Now</button>
@@ -439,6 +442,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
             <button class="crocheter-pill active" data-crocheter="ashley">🧵 Ashley</button>
             <button class="crocheter-pill" data-crocheter="liz">🪡 Liz</button>
             <button class="crocheter-pill" data-crocheter="sydni">🌷 Sydni</button>
+            <button class="crocheter-pill" data-crocheter="karen">🧶 Karen</button>
             <button class="crocheter-pill" data-crocheter="ami">🌸 Ami</button>
           </div>
           <input type="hidden" id="contractCrocheter" value="ashley">
@@ -489,6 +493,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
           <button class="crocheter-pill active" data-rates-crocheter="Ashley">🧵 Ashley</button>
           <button class="crocheter-pill" data-rates-crocheter="Liz">🪡 Liz</button>
           <button class="crocheter-pill" data-rates-crocheter="Sydni">🌷 Sydni</button>
+          <button class="crocheter-pill" data-rates-crocheter="Karen">🧶 Karen</button>
         </div>
 
         <!-- IMPORT FROM PDF / PASTE -->
@@ -658,6 +663,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
         <button type="button" class="croch-pill" data-val="Ashley">🧵 Ashley</button>
         <button type="button" class="croch-pill" data-val="Liz">🪡 Liz</button>
         <button type="button" class="croch-pill" data-val="Sydni">🌷 Sydni</button>
+        <button type="button" class="croch-pill" data-val="Karen">🧶 Karen</button>
       </div>
       <input type="hidden" id="fCrocheter" value="Amioki">
     </div>
@@ -1180,7 +1186,7 @@ async function renderDigestPreview() {
     api("getCrocheters")
   ]);
 
-  const roleMap = { ashley: "Ashley", liz: "Liz", sydni: "Sydni", ami: "Amioki" };
+  const roleMap = { ashley: "Ashley", liz: "Liz", sydni: "Sydni", karen: "Karen", ami: "Amioki" };
   const crocheterFilter = roleMap[role] || role;
   const crocheter = crochetersRes.crocheters?.find(c => c.role === role);
   const name = crocheter?.display_name || role;
@@ -1954,6 +1960,7 @@ function pickCrocheter() {
           <button class="pc-btn" data-val="Ashley" style="padding:12px 8px;border-radius:14px;border:2px solid var(--pink-100);background:var(--pink-50);font-size:13px;font-weight:600;cursor:pointer;transition:all .2s">🧵 Ashley</button>
           <button class="pc-btn" data-val="Liz" style="padding:12px 8px;border-radius:14px;border:2px solid var(--pink-100);background:var(--pink-50);font-size:13px;font-weight:600;cursor:pointer;transition:all .2s">🪡 Liz</button>
           <button class="pc-btn" data-val="Sydni" style="padding:12px 8px;border-radius:14px;border:2px solid var(--pink-100);background:var(--pink-50);font-size:13px;font-weight:600;cursor:pointer;transition:all .2s">🌷 Sydni</button>
+          <button class="pc-btn" data-val="Karen" style="padding:12px 8px;border-radius:14px;border:2px solid var(--pink-100);background:var(--pink-50);font-size:13px;font-weight:600;cursor:pointer;transition:all .2s">🧶 Karen</button>
         </div>
         <button id="pcCancel" style="width:100%;padding:10px;border-radius:12px;background:var(--pink-50);color:var(--mid);border:2px solid var(--pink-100);font-size:13px;font-weight:600;cursor:pointer">Cancel</button>
       </div>`;
@@ -2110,7 +2117,7 @@ $("saveContractBtn").addEventListener("click", async () => {
   const btn = $("saveContractBtn"); btn.disabled = true;
   btn.querySelector("span").textContent = "Saving...";
   try {
-    const nameMap = { ashley: "Ashley", liz: "Liz", sydni: "Sydni", ami: "Ami" };
+    const nameMap = { ashley: "Ashley", liz: "Liz", sydni: "Sydni", karen: "Karen", ami: "Ami" };
     const r = await api("saveContract", {
       crocheter: parsedContractData.crocheter,
       crocheter_name: nameMap[parsedContractData.crocheter] || parsedContractData.crocheter,
