@@ -902,18 +902,18 @@ document.querySelectorAll(".filter-chip").forEach(c => {
 document.querySelectorAll(".croch-chip").forEach(c => {
   c.addEventListener("click", () => {
     document.querySelectorAll(".croch-chip").forEach(x => x.classList.remove("active"));
-    c.classList.add("active"); currentCrocheter = c.dataset.croch; renderItems();
+    c.classList.add("active"); currentCrocheter = c.dataset.croch; refreshStats(); renderItems();
   });
 });
 
 // Data loading
 async function loadAll() {
   try {
-    const [inv, stats] = await Promise.all([api("getInventory"), api("getStats")]);
+    const inv = await api("getInventory");
     if (!inv.ok) throw new Error(inv.error || "Load failed");
     allItems = inv.items || [];
     refreshGroupNames();
-    renderStats(stats.stats || {});
+    refreshStats();
     renderItems();
     if (isMaster) updateUnmatchedBadge();
   } catch (err) {
@@ -1315,9 +1315,23 @@ $("savePrefsBtn").addEventListener("click", async () => {
 });
 
 // Render stats + items
+// Stats are computed from the loaded items so they follow the crocheter tab on the master dashboard.
+// Crocheters only ever load their own items, so theirs are always just their own totals.
+function refreshStats() {
+  const scoped = allItems.filter(i => currentCrocheter === "all" || i.crocheter === currentCrocheter);
+  const stats = { totalItems: scoped.length, inStock: 0, lowStock: 0, outOfStock: 0, totalOnHand: 0 };
+  scoped.forEach(i => {
+    stats.totalOnHand += i.on_hand || 0;
+    const st = stockStatus(i);
+    if (st === "out") stats.outOfStock++; else if (st === "low") stats.lowStock++; else stats.inStock++;
+  });
+  renderStats(stats);
+}
+
 function renderStats(stats) {
+  const whose = !isMaster ? "Your" : currentCrocheter === "all" ? "Everyone's" : `${currentCrocheter}'s`;
   $("statsGrid").innerHTML = [
-    { l: "On Hand", v: stats.totalOnHand || 0, c: "pink", s: `${stats.totalItems || 0} SKUs` },
+    { l: `${whose} total in stock`, v: stats.totalOnHand || 0, c: "pink", s: `${stats.totalItems || 0} SKUs` },
     { l: "In Stock", v: stats.inStock || 0, c: "mint", s: "items ok" },
     { l: "Low", v: stats.lowStock || 0, c: "peach", s: "need restock" },
     { l: "Out", v: stats.outOfStock || 0, c: "lavender", s: "zero qty" }
@@ -1502,7 +1516,7 @@ function renderItems() {
         const r = await api("adjustStock", { id, delta, note: "dashboard" });
         if (r.ok) {
           item.on_hand = r.newQty; renderItems();
-          const s = await api("getStats"); if (s.ok) renderStats(s.stats);
+          refreshStats();
         } else { toast(r.error, "error"); btn.disabled = false; }
       });
     });
