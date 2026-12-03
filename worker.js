@@ -1051,6 +1051,18 @@ async function matchItem(env, catalogId, name) {
       "SELECT * FROM items WHERE square_catalog_id = ? AND archived = 0 AND is_unsorted = 0"
     ).bind(catalogId).first();
     if (m) return m;
+
+    // 1b. SKU match — Square line items don't carry the SKU, so look it up on the
+    //     catalog variation and compare it to the Square Catalog ID field on items
+    //     (Ami enters SKUs there). Runs before name matching so a SKU hit wins even
+    //     if the Square name differs from the inventory name.
+    const sku = await fetchSquareSku(env, catalogId);
+    if (sku) {
+      const s = await env.DB.prepare(
+        "SELECT * FROM items WHERE LOWER(TRIM(square_catalog_id)) = LOWER(?) AND archived = 0 AND is_unsorted = 0"
+      ).bind(sku).first();
+      if (s) return s;
+    }
   }
   if (!name) return null;
 
@@ -1097,6 +1109,20 @@ async function matchItem(env, catalogId, name) {
   }
 
   return best;
+}
+
+// Look up the SKU for a Square catalog variation. Returns "" if there is none or the
+// lookup fails — never throws, so a Square hiccup just falls through to name matching.
+async function fetchSquareSku(env, catalogObjectId) {
+  if (!catalogObjectId) return "";
+  try {
+    const r = await fetch(`https://connect.squareup.com/v2/catalog/object/${encodeURIComponent(catalogObjectId)}`, {
+      headers: { Authorization: `Bearer ${env.SQUARE_TOKEN}`, "Square-Version": "2024-01-18" }
+    });
+    if (!r.ok) return "";
+    const d = await r.json();
+    return (d?.object?.item_variation_data?.sku || "").trim();
+  } catch (e) { return ""; }
 }
 
 function normalizeName(s) {
