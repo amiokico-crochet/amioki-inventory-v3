@@ -671,6 +671,15 @@ input,select,textarea{font-family:inherit;font-size:15px}
         <button class="btn btn-primary" id="consGo" style="margin-top:4px">Transfer ✿</button>
       </div>
       <div class="card" style="margin-top:14px">
+        <div class="card-title">🔗 Sales sheet link</div>
+        <p style="font-size:12px;color:var(--mid);margin-bottom:10px" id="consLinkHelp"></p>
+        <div class="field"><label id="consLinkLabel">Published CSV link</label><input type="text" id="consLinkUrl" placeholder="https://docs.google.com/spreadsheets/d/e/.../pub?gid=...&single=true&output=csv"></div>
+        <div class="modal-btns" style="margin-top:8px">
+          <button class="btn btn-primary" id="consLinkSave">Save link ✿</button>
+          <button class="btn btn-ghost" id="consLinkClear">Unlink</button>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px">
         <div class="card-title">🧾 Recent transfers</div>
         <div id="consRecent"></div>
       </div>
@@ -1962,13 +1971,22 @@ function renderConsignment() {
     consLocId = Number(b.dataset.loc); renderConsignment();
   }));
   const loc = d.locations.find(l => l.id === consLocId);
+  const syncNote = !loc ? "" : !loc.linked
+    ? `<div style="margin-top:12px;font-size:12px;color:var(--mid)">Not linked to a sales sheet — sales at ${esc(loc.name)} won't reduce this count. Link one below.</div>`
+    : loc.sync && !loc.sync.ok
+      ? `<div style="margin-top:12px;font-size:12px;color:var(--pink-600)">⚠️ Sheet sync problem: ${esc(loc.sync.error)}</div>`
+      : `<div style="margin-top:12px;font-size:12px;color:var(--mid)">🔗 Counts follow the ${esc(loc.name)} sales sheet.${loc.sync && loc.sync.pending.length
+          ? `<br>⏳ Sold on the sheet, not yet in stock here: ${loc.sync.pending.map(x => esc(x.name) + " ×" + x.qty).join(", ")}. Transfer that stock to ${esc(loc.name)} to apply it.` : ""}${loc.sync && loc.sync.unmatched.length
+          ? `<br>❓ Names on the sheet that match nothing here: ${loc.sync.unmatched.map(x => esc(x.name) + " ×" + x.qty).join(", ")}. Make the sheet's item name match the inventory name.` : ""}</div>`;
+  $("consLinkHelp").innerHTML = loc ? `In the sheet: File → Share → Publish to web → choose the <b>Sales Log</b> tab and <b>CSV</b>, then paste the link for <b>${esc(loc.name)}</b>. Only the Sales Log tab is published.` : "";
+  $("consLinkLabel").textContent = loc ? `Published CSV link — ${loc.name}` : "Published CSV link";
   if (!loc) { $("consLocBody").innerHTML = ""; }
   else if (!loc.items.length) {
-    $("consLocBody").innerHTML = `<div class="empty" style="margin-top:12px">${loc.status === "pending"
+    $("consLocBody").innerHTML = syncNote + `<div class="empty" style="margin-top:12px">${loc.status === "pending"
       ? esc(loc.name) + " is pending — no stock there yet. Transfer items below to get started."
       : "Nothing at " + esc(loc.name) + " right now."}</div>`;
   } else {
-    $("consLocBody").innerHTML = `<div style="margin-top:12px;font-size:12px;color:var(--mid)">${loc.units} items · ${consMoney(loc.value)} retail at ${esc(loc.name)}</div>
+    $("consLocBody").innerHTML = syncNote + `<div style="margin-top:12px;font-size:12px;color:var(--mid)">${loc.units} items · ${consMoney(loc.value)} retail at ${esc(loc.name)}</div>
       <div style="display:grid;gap:8px;margin-top:8px">${loc.items.map(i => `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--pink-50);border-radius:12px;border:1.5px solid var(--pink-100)">
           <div><div style="font-weight:700;font-size:14px;color:var(--ink)">${esc(i.name)}</div>
@@ -1994,7 +2012,7 @@ function renderConsignment() {
   $("consRecent").innerHTML = d.recent.length ? d.recent.slice(0, 12).map(t => {
     const l = d.locations.find(x => x.id === t.location_id);
     return `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--pink-100);font-size:12px">
-      <span>${t.qty > 0 ? "→" : "←"} ${esc(t.item_name)} · ${l ? esc(l.name) : ""}${t.note ? " · " + esc(t.note) : ""}</span>
+      <span>${t.kind === "sale" ? "🛍️" : t.qty > 0 ? "→" : "←"} ${esc(t.item_name)} · ${l ? esc(l.name) : ""}${t.note ? " · " + esc(t.note) : ""}</span>
       <b>${t.qty > 0 ? "+" : ""}${t.qty} · ${esc((t.created_at || "").slice(5, 10))}</b></div>`;
   }).join("") : '<div class="empty">No transfers yet.</div>';
 }
@@ -2032,6 +2050,20 @@ $("consGo").addEventListener("click", async () => {
     $("consQty").value = ""; $("consNote").value = "";
     await Promise.all([loadConsignment(), loadAll()]);
   } finally { $("consGo").disabled = false; }
+});
+
+$("consLinkSave").addEventListener("click", async () => {
+  const url = $("consLinkUrl").value.trim();
+  if (!url || !consLocId) return toast("Paste the published link first", "error");
+  const r = await api("setConsignmentSource", { location_id: consLocId, url });
+  if (!r.ok) return toast(r.error, "error");
+  toast("Linked ✿", "success"); $("consLinkUrl").value = ""; loadConsignment();
+});
+$("consLinkClear").addEventListener("click", async () => {
+  if (!consLocId) return;
+  const r = await api("setConsignmentSource", { location_id: consLocId, url: "" });
+  if (!r.ok) return toast(r.error, "error");
+  toast("Unlinked", "success"); loadConsignment();
 });
 
 $("consAddLoc").addEventListener("click", async () => {
