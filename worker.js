@@ -185,6 +185,15 @@ export default {
       if (action === "resolveUnmatchedBatch") return json(await resolveUnmatchedBatch(env, url.searchParams, ctx, who));
       if (action === "restoreItem")          return json(await restoreItem(env, url.searchParams, ctx));
       if (action === "archiveItem")          return json(await archiveItemManual(env, url.searchParams, ctx));
+      // ── CONSIGNMENT (master only) ──
+      if (action === "getConsignment" || action === "consignmentTransfer" || action === "addConsignmentLocation" || action === "setConsignmentSource") {
+        if (!role.isMaster) return json({ ok: false, error: "Not allowed" }, 403);
+        if (action === "getConsignment")          return json({ ok: true, ...(await getConsignment(env)) });
+        if (action === "consignmentTransfer")     return json(await consignmentTransfer(env, url.searchParams, ctx, who));
+        if (action === "addConsignmentLocation")  return json(await addConsignmentLocation(env, url.searchParams));
+        if (action === "setConsignmentSource")    return json(await setConsignmentSource(env, url.searchParams));
+      }
+
       if (action === "getCrocheters")        return json({ ok: true, crocheters: await getCrocheters(env) });
       if (action === "updateCrocheter")      return json(await updateCrocheterByMaster(env, url.searchParams));
       if (action === "rebuildInventory")     return json(await rebuildInventory(env));
@@ -429,6 +438,25 @@ async function ensureGroupColumn(env) {
     crocheter TEXT DEFAULT '', crocheter_name TEXT DEFAULT '', note TEXT DEFAULT '',
     status TEXT DEFAULT 'pending', resolution TEXT DEFAULT '',
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_at TEXT)`).run();
+  // Consignment: stock held at partner shops. items.on_hand stays the crocheter pool;
+  // a transfer moves units between that pool and a shop, so nothing else changes.
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active', note TEXT DEFAULT '', sales_csv_url TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_stock (
+    item_id INTEGER NOT NULL, location_id INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, location_id))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, item_name TEXT NOT NULL,
+    location_id INTEGER NOT NULL, qty INTEGER NOT NULL, note TEXT DEFAULT '', who TEXT DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'transfer', created_at TEXT DEFAULT CURRENT_TIMESTAMP)`).run();
+  // How many of each item's sheet sales have already been taken off a shop's stock
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_sync (
+    location_id INTEGER NOT NULL, item_id INTEGER NOT NULL, sold_applied INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (location_id, item_id))`).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('Tealux', 'active')").run();
+  await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('NorthEnd Market', 'pending')").run();
   _groupColReady = true;
 }
 
@@ -821,6 +849,190 @@ async function adjustStock(env, params, ctx, who) {
 }
 
 // ═══════════════════════════════════════════════════════════
+// CONSIGNMENT
+// items.on_hand = the crocheter's pool (batches and Square sales hit it as usual).
+// consignment_stock = units currently sitting at a shop. A transfer moves units
+// between the two, so pool + consignment is always the full count.
+// ═══════════════════════════════════════════════════════════
+
+async function getConsignment(env) {
+  await ensureGroupColumn(env);
+  const syncs = {};
+  const linked = (await env.DB.prepare("SELECT * FROM consignment_locations WHERE sales_csv_url != ''").all()).results;
+  for (const l of linked) {
+    try { syncs[l.id] = await syncConsignmentSales(env, l); }
+    catch (e) { syncs[l.id] = { ok: false, error: String(e.message || e).slice(0, 160), unmatched: [], pending: [] }; }
+  }
+  const locs = (await env.DB.prepare("SELECT * FROM consignment_locations ORDER BY id").all()).results;
+  const rows = (await env.DB.prepare(
+    `SELECT cs.location_id, cs.item_id, cs.qty, i.name, i.crocheter, i.price, i.on_hand
+       FROM consignment_stock cs JOIN items i ON i.id = cs.item_id
+      WHERE cs.qty > 0 ORDER BY i.name`).all()).results;
+  const recent = (await env.DB.prepare(
+    "SELECT * FROM consignment_transfers ORDER BY id DESC LIMIT 30").all()).results;
+  let totalUnits = 0, totalValue = 0;
+  const locations = locs.map(l => {
+    const items = rows.filter(r => r.location_id === l.id).map(r => ({
+      item_id: r.item_id, name: r.name, crocheter: r.crocheter, qty: r.qty,
+      price: r.price || 0, pool: r.on_hand
+    }));
+    const units = items.reduce((n, i) => n + i.qty, 0);
+    const value = items.reduce((n, i) => n + i.qty * i.price, 0);
+    totalUnits += units; totalValue += value;
+    const status = units > 0 ? "active" : (l.status === "pending" ? "pending" : "active");
+    return { id: l.id, name: l.name, status, note: l.note || "", units, value, items,
+      linked: !!l.sales_csv_url, sync: syncs[l.id] || null };
+  });
+  return { locations, totals: { units: totalUnits, value: totalValue }, recent };
+}
+
+async function consignmentTransfer(env, params, ctx, who) {
+  await ensureGroupColumn(env);
+  const itemId = Number(params.get("item_id"));
+  const locId  = Number(params.get("location_id"));
+  const qty    = Math.floor(Number(params.get("qty")));
+  const dir    = params.get("direction");            // "to" = pool -> shop, "from" = shop -> pool
+  const note   = (params.get("note") || "").trim();
+  if (!itemId || !locId || !(qty > 0)) return { ok: false, error: "item, location and a qty above 0 are required" };
+  if (dir !== "to" && dir !== "from") return { ok: false, error: "direction must be to or from" };
+  const item = await env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(itemId).first();
+  if (!item) return { ok: false, error: "Item not found" };
+  const loc = await env.DB.prepare("SELECT * FROM consignment_locations WHERE id = ?").bind(locId).first();
+  if (!loc) return { ok: false, error: "Location not found" };
+  const at = await env.DB.prepare("SELECT qty FROM consignment_stock WHERE item_id = ? AND location_id = ?").bind(itemId, locId).first();
+  const atShop = at ? at.qty : 0;
+  const now = new Date().toISOString();
+  if (dir === "to") {
+    if (qty > item.on_hand) return { ok: false, error: `Only ${item.on_hand} of "${item.name}" in the pool` };
+  } else if (qty > atShop) {
+    return { ok: false, error: `Only ${atShop} of "${item.name}" at ${loc.name}` };
+  }
+  const signed = dir === "to" ? qty : -qty;
+  // One atomic batch: pool, shop count, and the log entry change together.
+  await env.DB.batch([
+    env.DB.prepare("UPDATE items SET on_hand = on_hand - ?, updated_at = ? WHERE id = ?").bind(signed, now, itemId),
+    env.DB.prepare(
+      `INSERT INTO consignment_stock (item_id, location_id, qty) VALUES (?, ?, ?)
+       ON CONFLICT(item_id, location_id) DO UPDATE SET qty = qty + excluded.qty`).bind(itemId, locId, signed),
+    env.DB.prepare("INSERT INTO consignment_transfers (item_id, item_name, location_id, qty, note, who) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(itemId, item.name, locId, signed, note, who),
+    env.DB.prepare("UPDATE consignment_locations SET status = 'active' WHERE id = ? AND status = 'pending'").bind(locId)
+  ]);
+  ctx.waitUntil(auditLog(env, {
+    action: dir === "to" ? "consignment_out" : "consignment_back", item: item.name, qty: signed,
+    note: `${dir === "to" ? "To" : "From"} ${loc.name}${note ? " — " + note : ""} (by ${who})`
+  }));
+  return { ok: true, pool: item.on_hand - signed, atShop: atShop + signed };
+}
+
+// ── Sheet sync ────────────────────────────────────────────────
+// A shop can be linked to its sales sheet (Sales Log tab published as CSV). Each time the
+// Consignment tab loads, sold totals per item are compared with what was already taken off
+// the shop's stock, and only the difference is deducted — so it is safe to run repeatedly.
+// If a sale arrives before the stock was transferred, it stays pending and applies later.
+
+function parseCsv(text) {
+  const rows = []; let row = [], cur = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"' && text[i + 1] === '"') { cur += '"'; i++; }
+      else if (c === '"') q = false;
+      else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { row.push(cur); cur = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(cur); cur = ""; rows.push(row); row = [];
+    } else cur += c;
+  }
+  if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+
+function matchShopItem(name, candidates) {
+  const norm = normalizeName(name);
+  if (!norm) return null;
+  const exact = candidates.find(c => normalizeName(c.name) === norm);
+  if (exact) return exact;
+  const a = new Set(norm.split(" ").filter(Boolean));
+  let best = null, bestScore = 0;
+  for (const c of candidates) {
+    const b = new Set(normalizeName(c.name).split(" ").filter(Boolean));
+    const inter = [...a].filter(w => b.has(w)).length;
+    const score = inter / (a.size + b.size - inter || 1);
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  return bestScore >= 0.7 ? best : null;
+}
+
+async function syncConsignmentSales(env, loc) {
+  const res = await fetch(loc.sales_csv_url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) return { ok: false, error: `Could not read the sheet (HTTP ${res.status}). Check the published link.`, unmatched: [], pending: [] };
+  const rows = parseCsv(await res.text());
+  const head = (rows[0] || []).map(h => String(h).trim().toLowerCase());
+  const ci = head.indexOf("item"), cq = head.findIndex(h => h === "qty" || h === "quantity");
+  if (ci < 0 || cq < 0) return { ok: false, error: 'The published tab needs "Item" and "Qty" columns (use the Sales Log tab).', unmatched: [], pending: [] };
+  const sold = new Map();
+  for (const r of rows.slice(1)) {
+    const name = String(r[ci] || "").trim(), qty = Math.floor(Number(r[cq]));
+    if (name && qty > 0) sold.set(name, (sold.get(name) || 0) + qty);
+  }
+  const cands = (await env.DB.prepare(
+    `SELECT i.id, i.name FROM items i WHERE i.id IN (SELECT item_id FROM consignment_stock WHERE location_id = ?)`
+  ).bind(loc.id).all()).results;
+  // Several sheet names may map to one item; total them per item first.
+  const perItem = new Map(), unmatched = [];
+  for (const [name, qty] of sold) {
+    const it = matchShopItem(name, cands);
+    if (!it) { unmatched.push({ name, qty }); continue; }
+    perItem.set(it.id, { item: it, qty: (perItem.get(it.id)?.qty || 0) + qty });
+  }
+  const pending = [], now = new Date().toISOString();
+  for (const [itemId, { item, qty }] of perItem) {
+    const applied = (await env.DB.prepare("SELECT sold_applied FROM consignment_sync WHERE location_id = ? AND item_id = ?").bind(loc.id, itemId).first())?.sold_applied || 0;
+    const owed = qty - applied;
+    if (owed <= 0) continue;
+    const have = (await env.DB.prepare("SELECT qty FROM consignment_stock WHERE location_id = ? AND item_id = ?").bind(loc.id, itemId).first())?.qty || 0;
+    const take = Math.min(owed, have);
+    if (take > 0) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE consignment_stock SET qty = qty - ? WHERE location_id = ? AND item_id = ?").bind(take, loc.id, itemId),
+        env.DB.prepare(`INSERT INTO consignment_sync (location_id, item_id, sold_applied) VALUES (?, ?, ?)
+          ON CONFLICT(location_id, item_id) DO UPDATE SET sold_applied = sold_applied + excluded.sold_applied`).bind(loc.id, itemId, take),
+        env.DB.prepare("INSERT INTO consignment_transfers (item_id, item_name, location_id, qty, note, who, kind) VALUES (?, ?, ?, ?, ?, 'sheet', 'sale')")
+          .bind(itemId, item.name, loc.id, -take, `Sold at ${loc.name} (from sheet)`)
+      ]);
+    }
+    if (owed > take) pending.push({ name: item.name, qty: owed - take });
+  }
+  return { ok: true, unmatched, pending, at: now };
+}
+
+async function setConsignmentSource(env, params) {
+  await ensureGroupColumn(env);
+  const id = Number(params.get("location_id"));
+  const url = (params.get("url") || "").trim();
+  if (!id) return { ok: false, error: "location required" };
+  if (url && !/^https:\/\/docs\.google\.com\/spreadsheets\//.test(url)) return { ok: false, error: "That does not look like a Google Sheets link" };
+  await env.DB.prepare("UPDATE consignment_locations SET sales_csv_url = ? WHERE id = ?").bind(url, id).run();
+  return { ok: true };
+}
+
+async function addConsignmentLocation(env, params) {
+  await ensureGroupColumn(env);
+  const name = (params.get("name") || "").trim();
+  if (!name) return { ok: false, error: "Name required" };
+  try {
+    await env.DB.prepare("INSERT INTO consignment_locations (name, status) VALUES (?, 'pending')").bind(name).run();
+    return { ok: true };
+  } catch (err) {
+    if (String(err.message).includes("UNIQUE")) return { ok: false, error: `"${name}" already exists` };
+    throw err;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
 // ARCHIVE
 // ═══════════════════════════════════════════════════════════
 
@@ -832,6 +1044,10 @@ async function checkAndArchive(env, item, ctx) {
   if (item.on_hand > 0) return;
   if (!isArchiveCategory(item.category)) return;
   if (item.archived) return;
+  try {
+    const out = await env.DB.prepare("SELECT COALESCE(SUM(qty),0) AS n FROM consignment_stock WHERE item_id = ?").bind(item.id).first();
+    if (out && out.n > 0) return;   // still on consignment somewhere
+  } catch (e) {}
   await env.DB.batch([
     env.DB.prepare("UPDATE items SET archived = 1, archive_reason = 'auto', updated_at = ? WHERE id = ?")
       .bind(new Date().toISOString(), item.id),
