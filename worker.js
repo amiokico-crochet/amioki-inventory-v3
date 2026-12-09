@@ -186,12 +186,13 @@ export default {
       if (action === "restoreItem")          return json(await restoreItem(env, url.searchParams, ctx));
       if (action === "archiveItem")          return json(await archiveItemManual(env, url.searchParams, ctx));
       // ── CONSIGNMENT (master only) ──
-      if (action === "getConsignment" || action === "consignmentTransfer" || action === "addConsignmentLocation" || action === "setConsignmentSource") {
+      if (action === "getConsignment" || action === "consignmentTransfer" || action === "addConsignmentLocation" || action === "setConsignmentSource" || action === "consignmentSell") {
         if (!role.isMaster) return json({ ok: false, error: "Not allowed" }, 403);
         if (action === "getConsignment")          return json({ ok: true, ...(await getConsignment(env)) });
         if (action === "consignmentTransfer")     return json(await consignmentTransfer(env, url.searchParams, ctx, who));
         if (action === "addConsignmentLocation")  return json(await addConsignmentLocation(env, url.searchParams));
         if (action === "setConsignmentSource")    return json(await setConsignmentSource(env, url.searchParams));
+        if (action === "consignmentSell")         return json(await consignmentSell(env, url.searchParams, ctx, who));
       }
 
       if (action === "getCrocheters")        return json({ ok: true, crocheters: await getCrocheters(env) });
@@ -1044,6 +1045,44 @@ async function consignmentTransfer(env, params, ctx, who) {
     note: `${dir === "to" ? "To" : "From"} ${loc.name}${note ? " — " + note : ""} (by ${who})`
   }));
   return { ok: true, pool: item.on_hand - signed, atShop: atShop + signed };
+}
+
+async function consignmentSell(env, params, ctx, who) {
+  // A sale at the shop: the shop's count goes down (the pool is untouched), and for a linked
+  // shop the sale is also logged on the sheet's Sales Log so Sold, On hand and commission follow.
+  await ensureGroupColumn(env);
+  const itemId = Number(params.get("item_id"));
+  const locId  = Number(params.get("location_id"));
+  const qty    = Math.floor(Number(params.get("qty")));
+  const pay    = (params.get("payment") || "Cash").trim();
+  if (!itemId || !locId || !(qty > 0)) return { ok: false, error: "item, location and a qty above 0 are required" };
+  const item = await env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(itemId).first();
+  if (!item) return { ok: false, error: "Item not found" };
+  const loc = await env.DB.prepare("SELECT * FROM consignment_locations WHERE id = ?").bind(locId).first();
+  if (!loc) return { ok: false, error: "Location not found" };
+  let atShop;
+  if (loc.sheet_url) {
+    let m;
+    try { m = await mirrorShopSheet(env, loc); }
+    catch (e) { return { ok: false, error: "Could not reach the " + loc.name + " sheet, so the sale was not recorded. " + (e.message || "") }; }
+    const mine = m.perItem.get(itemId);
+    atShop = mine ? mine.qty : 0;
+    if (!mine) return { ok: false, error: `"${item.name}" is not on the ${loc.name} sheet` };
+    if (qty > atShop) return { ok: false, error: `Only ${atShop} of "${item.name}" at ${loc.name}` };
+    try { await callShopSheet(loc, { action: "sale", item: mine.sheetName, qty, payment: pay }); }
+    catch (e) { return { ok: false, error: "The sheet could not be updated, so the sale was not recorded. " + (e.message || "") }; }
+  } else {
+    const at = await env.DB.prepare("SELECT qty FROM consignment_stock WHERE item_id = ? AND location_id = ?").bind(itemId, locId).first();
+    atShop = at ? at.qty : 0;
+    if (qty > atShop) return { ok: false, error: `Only ${atShop} of "${item.name}" at ${loc.name}` };
+  }
+  await env.DB.batch([
+    env.DB.prepare("UPDATE consignment_stock SET qty = qty - ? WHERE item_id = ? AND location_id = ?").bind(qty, itemId, locId),
+    env.DB.prepare("INSERT INTO consignment_transfers (item_id, item_name, location_id, qty, note, who, kind) VALUES (?, ?, ?, ?, ?, ?, 'sale')")
+      .bind(itemId, item.name, locId, -qty, `Sold at ${loc.name} · ${pay}`, who)
+  ]);
+  ctx.waitUntil(auditLog(env, { action: "consignment_sale", item: item.name, qty: -qty, note: `Sold at ${loc.name} (${pay}) (by ${who})` }));
+  return { ok: true, atShop: atShop - qty };
 }
 
 async function setConsignmentSource(env, params) {

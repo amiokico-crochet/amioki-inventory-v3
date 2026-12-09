@@ -654,6 +654,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
         <div class="filter-bar" id="consDirBar">
           <button class="filter-chip active" data-dir="to">Pool → Shop</button>
           <button class="filter-chip" data-dir="from">Shop → Pool</button>
+          <button class="filter-chip" data-dir="sell">🛍️ Sold at shop</button>
         </div>
         <div class="field"><label>Shop</label>
           <select id="consLoc" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px"></select>
@@ -668,6 +669,11 @@ input,select,textarea{font-family:inherit;font-size:15px}
           <div class="field"><label>Qty</label><input type="number" id="consQty" min="1" placeholder="0"></div>
         </div>
         <div class="field"><label>Note (optional)</label><input type="text" id="consNote" placeholder="e.g. Dec restock drop-off"></div>
+        <div class="field" id="consPayField" style="display:none"><label>Paid with</label>
+          <select id="consPay" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px">
+            <option>Cash</option><option>Cash App</option><option>Venmo</option><option>Card</option>
+          </select>
+        </div>
         <button class="btn btn-primary" id="consGo" style="margin-top:4px">Transfer ✿</button>
       </div>
       <div class="card" style="margin-top:14px">
@@ -2020,6 +2026,8 @@ function renderConsignment() {
 function consSyncDir() {
   document.querySelectorAll("#consDirBar [data-dir]").forEach(b => b.classList.toggle("active", b.dataset.dir === consDir));
   $("consWhoField").style.display = consDir === "to" ? "" : "none";
+  $("consPayField").style.display = consDir === "sell" ? "" : "none";
+  $("consGo").textContent = consDir === "sell" ? "Record sale ✿" : "Transfer ✿";
   const locId = Number($("consLoc").value);
   let opts;
   if (consDir === "to") {
@@ -2053,29 +2061,14 @@ $("consGo").addEventListener("click", async () => {
   if (!item_id || !location_id || !(qty > 0)) return toast("Pick a shop, an item and a qty", "error");
   $("consGo").disabled = true;
   try {
-    const r = await api("consignmentTransfer", { item_id, location_id, qty, direction: consDir, note: $("consNote").value.trim() });
+    const r = consDir === "sell"
+      ? await api("consignmentSell", { item_id, location_id, qty, payment: $("consPay").value })
+      : await api("consignmentTransfer", { item_id, location_id, qty, direction: consDir, note: $("consNote").value.trim() });
     if (!r.ok) return toast(r.error, "error");
-    toast(consDir === "to" ? "Sent to shop ✿" : "Back in the pool ✿", "success");
+    toast(consDir === "to" ? "Sent to shop ✿" : consDir === "sell" ? "Sale recorded ✿" : "Back in the pool ✿", "success");
     $("consQty").value = ""; $("consNote").value = "";
     await Promise.all([loadConsignment(), loadAll()]);
   } finally { $("consGo").disabled = false; }
-});
-
-$("consLinkSave").addEventListener("click", async () => {
-  const url = $("consLinkUrl").value.trim(), key = $("consLinkKey").value.trim();
-  if (!url || !key || !consLocId) return toast("Paste the URL and the key", "error");
-  $("consLinkSave").disabled = true;
-  try {
-    const r = await api("setConsignmentSource", { location_id: consLocId, url, key });
-    if (!r.ok) return toast(r.error, "error");
-    toast("Connected ✿", "success"); $("consLinkUrl").value = ""; $("consLinkKey").value = ""; loadConsignment();
-  } finally { $("consLinkSave").disabled = false; }
-});
-$("consLinkClear").addEventListener("click", async () => {
-  if (!consLocId) return;
-  const r = await api("setConsignmentSource", { location_id: consLocId, url: "" });
-  if (!r.ok) return toast(r.error, "error");
-  toast("Disconnected", "success"); loadConsignment();
 });
 
 $("consAddLoc").addEventListener("click", async () => {
