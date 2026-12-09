@@ -654,6 +654,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
         <div class="filter-bar" id="consDirBar">
           <button class="filter-chip active" data-dir="to">Pool → Shop</button>
           <button class="filter-chip" data-dir="from">Shop → Pool</button>
+          <button class="filter-chip" data-dir="sell">🛍️ Sold at shop</button>
         </div>
         <div class="field"><label>Shop</label>
           <select id="consLoc" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px"></select>
@@ -668,15 +669,21 @@ input,select,textarea{font-family:inherit;font-size:15px}
           <div class="field"><label>Qty</label><input type="number" id="consQty" min="1" placeholder="0"></div>
         </div>
         <div class="field"><label>Note (optional)</label><input type="text" id="consNote" placeholder="e.g. Dec restock drop-off"></div>
+        <div class="field" id="consPayField" style="display:none"><label>Paid with</label>
+          <select id="consPay" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px">
+            <option>Cash</option><option>Cash App</option><option>Venmo</option><option>Card</option>
+          </select>
+        </div>
         <button class="btn btn-primary" id="consGo" style="margin-top:4px">Transfer ✿</button>
       </div>
       <div class="card" style="margin-top:14px">
-        <div class="card-title">🔗 Sales sheet link</div>
+        <div class="card-title">🔗 Sheet connection</div>
         <p style="font-size:12px;color:var(--mid);margin-bottom:10px" id="consLinkHelp"></p>
-        <div class="field"><label id="consLinkLabel">Published CSV link</label><input type="text" id="consLinkUrl" placeholder="https://docs.google.com/spreadsheets/d/e/.../pub?gid=...&single=true&output=csv"></div>
+        <div class="field"><label id="consLinkLabel">Published CSV link</label><input type="text" id="consLinkUrl" placeholder="https://script.google.com/macros/s/.../exec"></div>
+        <div class="field"><label>Key</label><input type="password" id="consLinkKey" placeholder="from the setup file" autocomplete="off"></div>
         <div class="modal-btns" style="margin-top:8px">
-          <button class="btn btn-primary" id="consLinkSave">Save link ✿</button>
-          <button class="btn btn-ghost" id="consLinkClear">Unlink</button>
+          <button class="btn btn-primary" id="consLinkSave">Connect ✿</button>
+          <button class="btn btn-ghost" id="consLinkClear">Disconnect</button>
         </div>
       </div>
       <div class="card" style="margin-top:14px">
@@ -1969,15 +1976,15 @@ function renderConsignment() {
     consLocId = Number(b.dataset.loc); renderConsignment();
   }));
   const loc = d.locations.find(l => l.id === consLocId);
+  const sheetOnlyCount = !loc ? 0 : loc.items.filter(i => i.sheetOnly).length;
   const syncNote = !loc ? "" : !loc.linked
-    ? `<div style="margin-top:12px;font-size:12px;color:var(--mid)">Not linked to a sales sheet — sales at ${esc(loc.name)} won't reduce this count. Link one below.</div>`
+    ? `<div style="margin-top:12px;font-size:12px;color:var(--mid)">Not connected to a sheet — counts here are only what you transfer. Connect ${esc(loc.name)}'s sheet below to follow its sales.</div>`
     : loc.sync && !loc.sync.ok
-      ? `<div style="margin-top:12px;font-size:12px;color:var(--pink-600)">⚠️ Sheet sync problem: ${esc(loc.sync.error)}</div>`
-      : `<div style="margin-top:12px;font-size:12px;color:var(--mid)">🔗 Counts follow the ${esc(loc.name)} sales sheet.${loc.sync && loc.sync.pending.length
-          ? `<br>⏳ Sold on the sheet, not yet in stock here: ${loc.sync.pending.map(x => esc(x.name) + " ×" + x.qty).join(", ")}. Transfer that stock to ${esc(loc.name)} to apply it.` : ""}${loc.sync && loc.sync.unmatched.length
-          ? `<br>❓ Names on the sheet that match nothing here: ${loc.sync.unmatched.map(x => esc(x.name) + " ×" + x.qty).join(", ")}. Make the sheet's item name match the inventory name.` : ""}</div>`;
-  $("consLinkHelp").innerHTML = loc ? `In the sheet: File → Share → Publish to web → choose the <b>Sales Log</b> tab and <b>CSV</b>, then paste the link for <b>${esc(loc.name)}</b>. Only the Sales Log tab is published.` : "";
-  $("consLinkLabel").textContent = loc ? `Published CSV link — ${loc.name}` : "Published CSV link";
+      ? `<div style="margin-top:12px;font-size:12px;color:var(--pink-600)">⚠️ Couldn't read the ${esc(loc.name)} sheet: ${esc(loc.sync.error)}. Showing the last known counts.</div>`
+      : `<div style="margin-top:12px;font-size:12px;color:var(--mid)">🔗 Live from the ${esc(loc.name)} sheet — sales there come off automatically, and transfers add to it.${sheetOnlyCount
+          ? `<br>❓ ${sheetOnlyCount} sheet item${sheetOnlyCount > 1 ? "s" : ""} not in your inventory yet (marked below). Add them to inventory with the same name to move them.` : ""}</div>`;
+  $("consLinkHelp").innerHTML = loc ? `Connect <b>${esc(loc.name)}</b>'s Google Sheet. Paste the Apps Script web app URL and the key from the setup file. The key is saved on the server and never shown again.` : "";
+  $("consLinkLabel").textContent = loc ? `Web app URL — ${loc.name}` : "Web app URL";
   if (!loc) { $("consLocBody").innerHTML = ""; }
   else if (!loc.items.length) {
     $("consLocBody").innerHTML = syncNote + `<div class="empty" style="margin-top:12px">${loc.status === "pending"
@@ -1988,9 +1995,9 @@ function renderConsignment() {
       <div style="display:grid;gap:8px;margin-top:8px">${loc.items.map(i => `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--pink-50);border-radius:12px;border:1.5px solid var(--pink-100)">
           <div><div style="font-weight:700;font-size:14px;color:var(--ink)">${esc(i.name)}</div>
-            <div style="font-size:11px;color:var(--mid)">👤 ${esc(i.crocheter)} · ${consMoney(i.price)} each · ${i.pool} in pool</div></div>
+            <div style="font-size:11px;color:var(--mid)">${i.sheetOnly ? "❓ not in your inventory · " + consMoney(i.price) + " each" : "👤 " + esc(i.crocheter) + " · " + consMoney(i.price) + " each · " + i.pool + " in pool"}</div></div>
           <div style="text-align:right"><div style="font-family:'Comfortaa',sans-serif;font-size:18px;font-weight:700;color:var(--ink)">${i.qty}</div>
-            <button class="act-btn" data-back="${i.item_id}" data-loc="${loc.id}" style="width:auto;padding:0 10px">↩ Return</button></div>
+            ${i.sheetOnly ? "" : `<button class="act-btn" data-back="${i.item_id}" data-loc="${loc.id}" style="width:auto;padding:0 10px">↩ Return</button>`}</div>
         </div>`).join("")}</div>`;
     $("consLocBody").querySelectorAll("[data-back]").forEach(b => b.addEventListener("click", () => {
       consDir = "from"; $("consLoc").value = b.dataset.loc;
@@ -2019,6 +2026,8 @@ function renderConsignment() {
 function consSyncDir() {
   document.querySelectorAll("#consDirBar [data-dir]").forEach(b => b.classList.toggle("active", b.dataset.dir === consDir));
   $("consWhoField").style.display = consDir === "to" ? "" : "none";
+  $("consPayField").style.display = consDir === "sell" ? "" : "none";
+  $("consGo").textContent = consDir === "sell" ? "Record sale ✿" : "Transfer ✿";
   const locId = Number($("consLoc").value);
   let opts;
   if (consDir === "to") {
@@ -2028,7 +2037,7 @@ function consSyncDir() {
       .map(i => `<option value="${i.id}">${esc(i.name)}${who === "all" ? " (" + esc(i.crocheter) + ")" : ""} — ${i.on_hand} in pool</option>`);
   } else {
     const loc = consData && consData.locations.find(l => l.id === locId);
-    opts = (loc ? loc.items : []).map(i => `<option value="${i.item_id}">${esc(i.name)} — ${i.qty} at shop</option>`);
+    opts = (loc ? loc.items.filter(i => !i.sheetOnly) : []).map(i => `<option value="${i.item_id}">${esc(i.name)} — ${i.qty} at shop</option>`);
   }
   $("consItem").innerHTML = opts.length ? opts.join("") : '<option value="">— nothing available —</option>';
 }
@@ -2052,26 +2061,14 @@ $("consGo").addEventListener("click", async () => {
   if (!item_id || !location_id || !(qty > 0)) return toast("Pick a shop, an item and a qty", "error");
   $("consGo").disabled = true;
   try {
-    const r = await api("consignmentTransfer", { item_id, location_id, qty, direction: consDir, note: $("consNote").value.trim() });
+    const r = consDir === "sell"
+      ? await api("consignmentSell", { item_id, location_id, qty, payment: $("consPay").value })
+      : await api("consignmentTransfer", { item_id, location_id, qty, direction: consDir, note: $("consNote").value.trim() });
     if (!r.ok) return toast(r.error, "error");
-    toast(consDir === "to" ? "Sent to shop ✿" : "Back in the pool ✿", "success");
+    toast(consDir === "to" ? "Sent to shop ✿" : consDir === "sell" ? "Sale recorded ✿" : "Back in the pool ✿", "success");
     $("consQty").value = ""; $("consNote").value = "";
     await Promise.all([loadConsignment(), loadAll()]);
   } finally { $("consGo").disabled = false; }
-});
-
-$("consLinkSave").addEventListener("click", async () => {
-  const url = $("consLinkUrl").value.trim();
-  if (!url || !consLocId) return toast("Paste the published link first", "error");
-  const r = await api("setConsignmentSource", { location_id: consLocId, url });
-  if (!r.ok) return toast(r.error, "error");
-  toast("Linked ✿", "success"); $("consLinkUrl").value = ""; loadConsignment();
-});
-$("consLinkClear").addEventListener("click", async () => {
-  if (!consLocId) return;
-  const r = await api("setConsignmentSource", { location_id: consLocId, url: "" });
-  if (!r.ok) return toast(r.error, "error");
-  toast("Unlinked", "success"); loadConsignment();
 });
 
 $("consAddLoc").addEventListener("click", async () => {
