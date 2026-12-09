@@ -313,6 +313,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <button class="tab master-only" data-tab="batches" style="display:none">Batches <span class="badge" id="batchBadge" style="display:none">0</span></button>
       <button class="tab master-only" data-tab="materials" style="display:none">🧶 Supplies</button>
       <button class="tab master-only" data-tab="candy" style="display:none">🍬 Candy</button>
+      <button class="tab master-only" data-tab="consignment" style="display:none">🏪 Consignment</button>
     </div>
 
     <!-- INVENTORY -->
@@ -640,6 +641,46 @@ input,select,textarea{font-family:inherit;font-size:15px}
       </div>
     </div>
 
+    <!-- CONSIGNMENT (master only) -->
+    <div class="tab-panel" id="panel-consignment">
+      <div class="card">
+        <div class="card-title">🏪 On consignment</div>
+        <div id="consTotals"><div class="loading">Loading...</div></div>
+        <div class="filter-bar" id="consLocBar" style="margin-top:12px"></div>
+        <div id="consLocBody"></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-title">🔁 Transfer stock</div>
+        <div class="filter-bar" id="consDirBar">
+          <button class="filter-chip active" data-dir="to">Pool → Shop</button>
+          <button class="filter-chip" data-dir="from">Shop → Pool</button>
+        </div>
+        <div class="field"><label>Shop</label>
+          <select id="consLoc" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px"></select>
+        </div>
+        <div class="field" id="consWhoField"><label>Take from</label>
+          <select id="consWho" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px"></select>
+        </div>
+        <div class="field-row">
+          <div class="field" style="flex:2"><label>Item</label>
+            <select id="consItem" style="width:100%;padding:10px 14px;border:2px solid var(--pink-100);border-radius:12px;background:var(--pink-50);font-size:14px"></select>
+          </div>
+          <div class="field"><label>Qty</label><input type="number" id="consQty" min="1" placeholder="0"></div>
+        </div>
+        <div class="field"><label>Note (optional)</label><input type="text" id="consNote" placeholder="e.g. Dec restock drop-off"></div>
+        <button class="btn btn-primary" id="consGo" style="margin-top:4px">Transfer ✿</button>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-title">🧾 Recent transfers</div>
+        <div id="consRecent"></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-title">➕ Add a shop</div>
+        <div class="field"><label>Shop name</label><input type="text" id="consNewName" placeholder="e.g. Seaside Gift Shop"></div>
+        <button class="btn btn-ghost" id="consAddLoc">Add shop ✿</button>
+      </div>
+    </div>
+
     <!-- BATCHES (master only) -->
     <div class="tab-panel" id="panel-batches">
       <p style="font-size:13px;color:var(--mid);margin-bottom:14px">Review and approve incoming batches from your crocheters.</p>
@@ -878,6 +919,7 @@ document.querySelectorAll(".tab").forEach(t => {
     if (currentTab === "batches")       loadBatches();
     if (currentTab === "materials")     loadMaterials();
     if (currentTab === "candy")         loadCandy();
+    if (currentTab === "consignment")   loadConsignment();
   });
 });
 
@@ -1887,6 +1929,117 @@ $("matDeductBtn").addEventListener("click", async () => {
   toast("Deducted ✿", "success");
   $("matDeductQty").value = ""; $("matDeductNote").value = "";
   loadMaterials();
+});
+
+// ── CONSIGNMENT ──
+let consData = null, consLocId = null, consDir = "to";
+const consMoney = n => "$" + Number(n || 0).toFixed(2);
+
+async function loadConsignment() {
+  const r = await api("getConsignment");
+  if (!r.ok) { $("consTotals").innerHTML = `<div class="empty">${esc(r.error)}</div>`; return; }
+  consData = r;
+  if (!consData.locations.some(l => l.id === consLocId)) consLocId = consData.locations.length ? consData.locations[0].id : null;
+  renderConsignment();
+}
+
+function renderConsignment() {
+  const d = consData; if (!d) return;
+  $("consTotals").innerHTML = `
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:120px;padding:10px 14px;background:var(--pink-50);border-radius:12px;border:1.5px solid var(--pink-100)">
+        <div style="font-size:11px;color:var(--mid)">Total on consignment</div>
+        <div style="font-family:'Comfortaa',sans-serif;font-size:22px;font-weight:700;color:var(--ink)">${d.totals.units} <span style="font-size:12px;font-weight:600">items</span></div>
+      </div>
+      <div style="flex:1;min-width:120px;padding:10px 14px;background:var(--pink-50);border-radius:12px;border:1.5px solid var(--pink-100)">
+        <div style="font-size:11px;color:var(--mid)">Retail value</div>
+        <div style="font-family:'Comfortaa',sans-serif;font-size:22px;font-weight:700;color:var(--ink)">${consMoney(d.totals.value)}</div>
+      </div>
+    </div>`;
+  $("consLocBar").innerHTML = d.locations.map(l =>
+    `<button class="filter-chip ${l.id === consLocId ? "active" : ""}" data-loc="${l.id}">${esc(l.name)} · ${l.units}${l.status === "pending" ? " · pending" : ""}</button>`).join("");
+  $("consLocBar").querySelectorAll("[data-loc]").forEach(b => b.addEventListener("click", () => {
+    consLocId = Number(b.dataset.loc); renderConsignment();
+  }));
+  const loc = d.locations.find(l => l.id === consLocId);
+  if (!loc) { $("consLocBody").innerHTML = ""; }
+  else if (!loc.items.length) {
+    $("consLocBody").innerHTML = `<div class="empty" style="margin-top:12px">${loc.status === "pending"
+      ? esc(loc.name) + " is pending — no stock there yet. Transfer items below to get started."
+      : "Nothing at " + esc(loc.name) + " right now."}</div>`;
+  } else {
+    $("consLocBody").innerHTML = `<div style="margin-top:12px;font-size:12px;color:var(--mid)">${loc.units} items · ${consMoney(loc.value)} retail at ${esc(loc.name)}</div>
+      <div style="display:grid;gap:8px;margin-top:8px">${loc.items.map(i => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--pink-50);border-radius:12px;border:1.5px solid var(--pink-100)">
+          <div><div style="font-weight:700;font-size:14px;color:var(--ink)">${esc(i.name)}</div>
+            <div style="font-size:11px;color:var(--mid)">👤 ${esc(i.crocheter)} · ${consMoney(i.price)} each · ${i.pool} in pool</div></div>
+          <div style="text-align:right"><div style="font-family:'Comfortaa',sans-serif;font-size:18px;font-weight:700;color:var(--ink)">${i.qty}</div>
+            <button class="act-btn" data-back="${i.item_id}" data-loc="${loc.id}" style="width:auto;padding:0 10px">↩ Return</button></div>
+        </div>`).join("")}</div>`;
+    $("consLocBody").querySelectorAll("[data-back]").forEach(b => b.addEventListener("click", () => {
+      consDir = "from"; $("consLoc").value = b.dataset.loc;
+      consSyncDir(); $("consItem").value = b.dataset.back; $("consQty").focus();
+      $("consGo").scrollIntoView({ behavior: "smooth", block: "center" });
+    }));
+  }
+  // transfer form
+  const prevLoc = $("consLoc").value;
+  $("consLoc").innerHTML = d.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join("");
+  $("consLoc").value = prevLoc && d.locations.some(l => String(l.id) === prevLoc) ? prevLoc : String(consLocId || "");
+  const crochs = [...new Set(allItems.map(i => i.crocheter).filter(Boolean))].sort();
+  const prevWho = $("consWho").value || (crochs.includes("Ashley") ? "Ashley" : "all");
+  $("consWho").innerHTML = '<option value="all">Everyone</option>' + crochs.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  $("consWho").value = prevWho;
+  consSyncDir();
+  $("consRecent").innerHTML = d.recent.length ? d.recent.slice(0, 12).map(t => {
+    const l = d.locations.find(x => x.id === t.location_id);
+    return `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--pink-100);font-size:12px">
+      <span>${t.qty > 0 ? "→" : "←"} ${esc(t.item_name)} · ${l ? esc(l.name) : ""}${t.note ? " · " + esc(t.note) : ""}</span>
+      <b>${t.qty > 0 ? "+" : ""}${t.qty} · ${esc((t.created_at || "").slice(5, 10))}</b></div>`;
+  }).join("") : '<div class="empty">No transfers yet.</div>';
+}
+
+// Item choices follow the direction: pool items going out, shop items coming back.
+function consSyncDir() {
+  document.querySelectorAll("#consDirBar [data-dir]").forEach(b => b.classList.toggle("active", b.dataset.dir === consDir));
+  $("consWhoField").style.display = consDir === "to" ? "" : "none";
+  const locId = Number($("consLoc").value);
+  let opts;
+  if (consDir === "to") {
+    const who = $("consWho").value;
+    opts = allItems.filter(i => i.on_hand > 0 && (who === "all" || i.crocheter === who))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(i => `<option value="${i.id}">${esc(i.name)}${who === "all" ? " (" + esc(i.crocheter) + ")" : ""} — ${i.on_hand} in pool</option>`);
+  } else {
+    const loc = consData && consData.locations.find(l => l.id === locId);
+    opts = (loc ? loc.items : []).map(i => `<option value="${i.item_id}">${esc(i.name)} — ${i.qty} at shop</option>`);
+  }
+  $("consItem").innerHTML = opts.length ? opts.join("") : '<option value="">— nothing available —</option>';
+}
+
+document.querySelectorAll("#consDirBar [data-dir]").forEach(b => b.addEventListener("click", () => { consDir = b.dataset.dir; consSyncDir(); }));
+$("consLoc").addEventListener("change", consSyncDir);
+$("consWho").addEventListener("change", consSyncDir);
+
+$("consGo").addEventListener("click", async () => {
+  const item_id = $("consItem").value, location_id = $("consLoc").value, qty = Number($("consQty").value);
+  if (!item_id || !location_id || !(qty > 0)) return toast("Pick a shop, an item and a qty", "error");
+  $("consGo").disabled = true;
+  try {
+    const r = await api("consignmentTransfer", { item_id, location_id, qty, direction: consDir, note: $("consNote").value.trim() });
+    if (!r.ok) return toast(r.error, "error");
+    toast(consDir === "to" ? "Sent to shop ✿" : "Back in the pool ✿", "success");
+    $("consQty").value = ""; $("consNote").value = "";
+    await Promise.all([loadConsignment(), loadAll()]);
+  } finally { $("consGo").disabled = false; }
+});
+
+$("consAddLoc").addEventListener("click", async () => {
+  const name = $("consNewName").value.trim();
+  if (!name) return toast("Shop name required", "error");
+  const r = await api("addConsignmentLocation", { name });
+  if (!r.ok) return toast(r.error, "error");
+  toast("Shop added ✿", "success"); $("consNewName").value = ""; loadConsignment();
 });
 
 // ── CANDY ──

@@ -185,6 +185,14 @@ export default {
       if (action === "resolveUnmatchedBatch") return json(await resolveUnmatchedBatch(env, url.searchParams, ctx, who));
       if (action === "restoreItem")          return json(await restoreItem(env, url.searchParams, ctx));
       if (action === "archiveItem")          return json(await archiveItemManual(env, url.searchParams, ctx));
+      // ── CONSIGNMENT (master only) ──
+      if (action === "getConsignment" || action === "consignmentTransfer" || action === "addConsignmentLocation") {
+        if (!role.isMaster) return json({ ok: false, error: "Not allowed" }, 403);
+        if (action === "getConsignment")          return json({ ok: true, ...(await getConsignment(env)) });
+        if (action === "consignmentTransfer")     return json(await consignmentTransfer(env, url.searchParams, ctx, who));
+        if (action === "addConsignmentLocation")  return json(await addConsignmentLocation(env, url.searchParams));
+      }
+
       if (action === "getCrocheters")        return json({ ok: true, crocheters: await getCrocheters(env) });
       if (action === "updateCrocheter")      return json(await updateCrocheterByMaster(env, url.searchParams));
       if (action === "rebuildInventory")     return json(await rebuildInventory(env));
@@ -429,6 +437,20 @@ async function ensureGroupColumn(env) {
     crocheter TEXT DEFAULT '', crocheter_name TEXT DEFAULT '', note TEXT DEFAULT '',
     status TEXT DEFAULT 'pending', resolution TEXT DEFAULT '',
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, resolved_at TEXT)`).run();
+  // Consignment: stock held at partner shops. items.on_hand stays the crocheter pool;
+  // a transfer moves units between that pool and a shop, so nothing else changes.
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active', note TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_stock (
+    item_id INTEGER NOT NULL, location_id INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, location_id))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS consignment_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, item_name TEXT NOT NULL,
+    location_id INTEGER NOT NULL, qty INTEGER NOT NULL, note TEXT DEFAULT '', who TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP)`).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('Tealux', 'active')").run();
+  await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('NorthEnd Market', 'pending')").run();
   _groupColReady = true;
 }
 
@@ -821,6 +843,89 @@ async function adjustStock(env, params, ctx, who) {
 }
 
 // ═══════════════════════════════════════════════════════════
+// CONSIGNMENT
+// items.on_hand = the crocheter's pool (batches and Square sales hit it as usual).
+// consignment_stock = units currently sitting at a shop. A transfer moves units
+// between the two, so pool + consignment is always the full count.
+// ═══════════════════════════════════════════════════════════
+
+async function getConsignment(env) {
+  await ensureGroupColumn(env);
+  const locs = (await env.DB.prepare("SELECT * FROM consignment_locations ORDER BY id").all()).results;
+  const rows = (await env.DB.prepare(
+    `SELECT cs.location_id, cs.item_id, cs.qty, i.name, i.crocheter, i.price, i.on_hand
+       FROM consignment_stock cs JOIN items i ON i.id = cs.item_id
+      WHERE cs.qty > 0 ORDER BY i.name`).all()).results;
+  const recent = (await env.DB.prepare(
+    "SELECT * FROM consignment_transfers ORDER BY id DESC LIMIT 30").all()).results;
+  let totalUnits = 0, totalValue = 0;
+  const locations = locs.map(l => {
+    const items = rows.filter(r => r.location_id === l.id).map(r => ({
+      item_id: r.item_id, name: r.name, crocheter: r.crocheter, qty: r.qty,
+      price: r.price || 0, pool: r.on_hand
+    }));
+    const units = items.reduce((n, i) => n + i.qty, 0);
+    const value = items.reduce((n, i) => n + i.qty * i.price, 0);
+    totalUnits += units; totalValue += value;
+    const status = units > 0 ? "active" : (l.status === "pending" ? "pending" : "active");
+    return { id: l.id, name: l.name, status, note: l.note || "", units, value, items };
+  });
+  return { locations, totals: { units: totalUnits, value: totalValue }, recent };
+}
+
+async function consignmentTransfer(env, params, ctx, who) {
+  await ensureGroupColumn(env);
+  const itemId = Number(params.get("item_id"));
+  const locId  = Number(params.get("location_id"));
+  const qty    = Math.floor(Number(params.get("qty")));
+  const dir    = params.get("direction");            // "to" = pool -> shop, "from" = shop -> pool
+  const note   = (params.get("note") || "").trim();
+  if (!itemId || !locId || !(qty > 0)) return { ok: false, error: "item, location and a qty above 0 are required" };
+  if (dir !== "to" && dir !== "from") return { ok: false, error: "direction must be to or from" };
+  const item = await env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(itemId).first();
+  if (!item) return { ok: false, error: "Item not found" };
+  const loc = await env.DB.prepare("SELECT * FROM consignment_locations WHERE id = ?").bind(locId).first();
+  if (!loc) return { ok: false, error: "Location not found" };
+  const at = await env.DB.prepare("SELECT qty FROM consignment_stock WHERE item_id = ? AND location_id = ?").bind(itemId, locId).first();
+  const atShop = at ? at.qty : 0;
+  const now = new Date().toISOString();
+  if (dir === "to") {
+    if (qty > item.on_hand) return { ok: false, error: `Only ${item.on_hand} of "${item.name}" in the pool` };
+  } else if (qty > atShop) {
+    return { ok: false, error: `Only ${atShop} of "${item.name}" at ${loc.name}` };
+  }
+  const signed = dir === "to" ? qty : -qty;
+  // One atomic batch: pool, shop count, and the log entry change together.
+  await env.DB.batch([
+    env.DB.prepare("UPDATE items SET on_hand = on_hand - ?, updated_at = ? WHERE id = ?").bind(signed, now, itemId),
+    env.DB.prepare(
+      `INSERT INTO consignment_stock (item_id, location_id, qty) VALUES (?, ?, ?)
+       ON CONFLICT(item_id, location_id) DO UPDATE SET qty = qty + excluded.qty`).bind(itemId, locId, signed),
+    env.DB.prepare("INSERT INTO consignment_transfers (item_id, item_name, location_id, qty, note, who) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(itemId, item.name, locId, signed, note, who),
+    env.DB.prepare("UPDATE consignment_locations SET status = 'active' WHERE id = ? AND status = 'pending'").bind(locId)
+  ]);
+  ctx.waitUntil(auditLog(env, {
+    action: dir === "to" ? "consignment_out" : "consignment_back", item: item.name, qty: signed,
+    note: `${dir === "to" ? "To" : "From"} ${loc.name}${note ? " — " + note : ""} (by ${who})`
+  }));
+  return { ok: true, pool: item.on_hand - signed, atShop: atShop + signed };
+}
+
+async function addConsignmentLocation(env, params) {
+  await ensureGroupColumn(env);
+  const name = (params.get("name") || "").trim();
+  if (!name) return { ok: false, error: "Name required" };
+  try {
+    await env.DB.prepare("INSERT INTO consignment_locations (name, status) VALUES (?, 'pending')").bind(name).run();
+    return { ok: true };
+  } catch (err) {
+    if (String(err.message).includes("UNIQUE")) return { ok: false, error: `"${name}" already exists` };
+    throw err;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
 // ARCHIVE
 // ═══════════════════════════════════════════════════════════
 
@@ -832,6 +937,10 @@ async function checkAndArchive(env, item, ctx) {
   if (item.on_hand > 0) return;
   if (!isArchiveCategory(item.category)) return;
   if (item.archived) return;
+  try {
+    const out = await env.DB.prepare("SELECT COALESCE(SUM(qty),0) AS n FROM consignment_stock WHERE item_id = ?").bind(item.id).first();
+    if (out && out.n > 0) return;   // still on consignment somewhere
+  } catch (e) {}
   await env.DB.batch([
     env.DB.prepare("UPDATE items SET archived = 1, archive_reason = 'auto', updated_at = ? WHERE id = ?")
       .bind(new Date().toISOString(), item.id),
