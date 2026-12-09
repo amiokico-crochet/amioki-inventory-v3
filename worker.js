@@ -406,6 +406,38 @@ async function updateCrocheterByMaster(env, params) {
 // dashboard rolls the variants up into one group total. No stock logic changes.
 // ═══════════════════════════════════════════════════════════
 
+
+// Ashley's July 2026 piece rates ($13.10/hr Star Crocheter rate). Seeded only when Ashley has
+// no rates at all, so the numbers are always in the database even without the Rates screen.
+const ASHLEY_JULY_2026_RATES = [
+  { item_name: "Chickens",                       labor_rate: 5.46, material_cost: 1.43, total_rate: 6.89,  time_min: 25 },
+  { item_name: "Baby Chicks",                     labor_rate: 3.71, material_cost: 0.78, total_rate: 4.49,  time_min: 17 },
+  { item_name: "Octopi (Bernat Blanket)",         labor_rate: 5.02, material_cost: 1.28, total_rate: 6.30,  time_min: 23 },
+  { item_name: "Octopi (Skinny Chenille)",        labor_rate: 5.02, material_cost: 0.25, total_rate: 5.27,  time_min: 23 },
+  { item_name: "Mama Possum",                     labor_rate: 5.89, material_cost: 1.14, total_rate: 7.03,  time_min: 27 },
+  { item_name: "Baby Possum",                     labor_rate: 5.89, material_cost: 0.87, total_rate: 6.76,  time_min: 27 },
+  { item_name: "Heart Keychain",                  labor_rate: 0.66, material_cost: 0.11, total_rate: 0.77,  time_min: 3  },
+  { item_name: "Bear Coasters",                   labor_rate: 2.40, material_cost: 0.17, total_rate: 2.57,  time_min: 11 },
+  { item_name: "Cherry Blossom Pouch",            labor_rate: 9.82, material_cost: 0.34, total_rate: 10.16, time_min: 45 },
+  { item_name: "Apple Coasters",                  labor_rate: 3.71, material_cost: 0.19, total_rate: 3.90,  time_min: 17 },
+  { item_name: "Pet Rock",                        labor_rate: 1.96, material_cost: 0.53, total_rate: 2.49,  time_min: 9  },
+  { item_name: "Mini Loaf Cat",                   labor_rate: 3.27, material_cost: 0.79, total_rate: 4.06,  time_min: 15 },
+  { item_name: "Mini Loaf Cat (Yarn Given)",      labor_rate: 3.27, material_cost: 0.09, total_rate: 3.36,  time_min: 15 },
+  { item_name: "Christmas Baby Chick",            labor_rate: 7.21, material_cost: 1.65, total_rate: 8.86,  time_min: 33 },
+  { item_name: "Baby Christmas Tree",             labor_rate: 8.95, material_cost: 1.85, total_rate: 10.80, time_min: 41 },
+  { item_name: "Mini Bee",                        labor_rate: 3.93, material_cost: 0.89, total_rate: 4.82,  time_min: 18 },
+  { item_name: "Mini Bee (with Heart Keychain)",  labor_rate: 3.93, material_cost: 1.10, total_rate: 5.03,  time_min: 18 }
+];
+async function ensureAshleyRates(env) {
+  const have = await env.DB.prepare("SELECT COUNT(*) AS n FROM piece_rates WHERE crocheter = 'Ashley'").first();
+  if (have && have.n > 0) return;
+  const now = new Date().toISOString();
+  await env.DB.batch(ASHLEY_JULY_2026_RATES.map(r => env.DB.prepare(
+    `INSERT OR IGNORE INTO piece_rates (crocheter, item_name, labor_rate, material_cost, total_rate, time_min, notes, updated_at)
+     VALUES ('Ashley', ?, ?, ?, ?, ?, 'Star Crocheter rate — July 2026', ?)`
+  ).bind(r.item_name, r.labor_rate, r.material_cost, r.total_rate, r.time_min, now)));
+}
+
 let _groupColReady = false;
 async function ensureGroupColumn(env) {
   if (_groupColReady) return;
@@ -457,6 +489,7 @@ async function ensureGroupColumn(env) {
     PRIMARY KEY (location_id, item_id))`).run();
   await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('Tealux', 'active')").run();
   await env.DB.prepare("INSERT OR IGNORE INTO consignment_locations (name, status) VALUES ('NorthEnd Market', 'pending')").run();
+  try { await ensureAshleyRates(env); } catch (e) { console.error("ensureAshleyRates:", e.message); }
   _groupColReady = true;
 }
 

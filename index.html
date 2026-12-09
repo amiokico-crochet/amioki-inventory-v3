@@ -309,16 +309,15 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <button class="tab master-only" data-tab="archive" style="display:none">Archive</button>
       <button class="tab master-only" data-tab="notifications" style="display:none">Alerts</button>
       <button class="tab master-only" data-tab="contracts" style="display:none">Contracts</button>
-      <button class="tab master-only" data-tab="rates" style="display:none">💰 Rates</button>
       <button class="tab master-only" data-tab="batches" style="display:none">Batches <span class="badge" id="batchBadge" style="display:none">0</span></button>
       <button class="tab master-only" data-tab="materials" style="display:none">🧶 Supplies</button>
       <button class="tab master-only" data-tab="candy" style="display:none">🍬 Candy</button>
-      <button class="tab master-only" data-tab="consignment" style="display:none">🏪 Consignment</button>
     </div>
 
     <!-- INVENTORY -->
     <div class="tab-panel active" id="panel-inventory">
       <div class="stats-grid" id="statsGrid"></div>
+      <button class="btn btn-ghost master-only" id="consOpenBtn" style="display:none;width:100%;margin-bottom:10px">🏪 Consignment — stock at shops ›</button>
       <div class="search-row">
         <input type="text" class="search-input" id="searchInput" placeholder="🔍 Search items...">
         <button class="icon-btn" id="refreshBtn">↻</button>
@@ -643,6 +642,7 @@ input,select,textarea{font-family:inherit;font-size:15px}
 
     <!-- CONSIGNMENT (master only) -->
     <div class="tab-panel" id="panel-consignment">
+      <button class="btn btn-ghost" id="consBack" style="width:100%;margin-bottom:10px">‹ Back to Inventory</button>
       <div class="card">
         <div class="card-title">🏪 On consignment</div>
         <div id="consTotals"><div class="loading">Loading...</div></div>
@@ -924,11 +924,9 @@ document.querySelectorAll(".tab").forEach(t => {
     if (currentTab === "archive")       loadArchive();
     if (currentTab === "notifications") loadNotifications();
     if (currentTab === "contracts")     loadContracts();
-    if (currentTab === "rates")         loadPieceRates();
     if (currentTab === "batches")       loadBatches();
     if (currentTab === "materials")     loadMaterials();
     if (currentTab === "candy")         loadCandy();
-    if (currentTab === "consignment")   loadConsignment();
   });
 });
 
@@ -2038,6 +2036,16 @@ function consSyncDir() {
 document.querySelectorAll("#consDirBar [data-dir]").forEach(b => b.addEventListener("click", () => { consDir = b.dataset.dir; consSyncDir(); }));
 $("consLoc").addEventListener("change", consSyncDir);
 $("consWho").addEventListener("change", consSyncDir);
+
+function showConsignment(on) {
+  document.querySelectorAll(".tab-panel").forEach(x => x.classList.remove("active"));
+  $(on ? "panel-consignment" : "panel-inventory").classList.add("active");
+  currentTab = on ? "consignment" : "inventory";
+  window.scrollTo(0, 0);
+  if (on) loadConsignment();
+}
+$("consOpenBtn").addEventListener("click", () => showConsignment(true));
+$("consBack").addEventListener("click", () => showConsignment(false));
 
 $("consGo").addEventListener("click", async () => {
   const item_id = $("consItem").value, location_id = $("consLoc").value, qty = Number($("consQty").value);
