@@ -679,12 +679,13 @@ input,select,textarea{font-family:inherit;font-size:15px}
       <div class="card" style="margin-top:14px">
         <div class="card-title">🔗 Sheet connection</div>
         <p style="font-size:12px;color:var(--mid);margin-bottom:10px" id="consLinkHelp"></p>
-        <div class="field"><label id="consLinkLabel">Published CSV link</label><input type="text" id="consLinkUrl" placeholder="https://script.google.com/macros/s/.../exec"></div>
-        <div class="field"><label>Key</label><input type="password" id="consLinkKey" placeholder="from the setup file" autocomplete="off"></div>
-        <div class="modal-btns" style="margin-top:8px">
-          <button class="btn btn-primary" id="consLinkSave">Connect ✿</button>
-          <button class="btn btn-ghost" id="consLinkClear">Disconnect</button>
+        <div id="consLinkState" style="display:none;padding:10px 14px;background:var(--pink-50);border:1.5px solid var(--pink-100);border-radius:12px;font-size:13px;color:var(--ink);margin-bottom:10px"></div>
+        <div id="consLinkForm">
+          <div class="field"><label id="consLinkLabel">Web app URL</label><input type="text" id="consLinkUrl" placeholder="https://script.google.com/macros/s/.../exec"></div>
+          <div class="field"><label>Key</label><input type="password" id="consLinkKey" placeholder="from the setup file" autocomplete="off"></div>
+          <button class="btn btn-primary" id="consLinkSave" style="margin-top:8px">Connect ✿</button>
         </div>
+        <button class="btn btn-ghost" id="consLinkClear" style="display:none;margin-top:4px">Disconnect</button>
       </div>
       <div class="card" style="margin-top:14px">
         <div class="card-title">🧾 Recent transfers</div>
@@ -1985,6 +1986,12 @@ function renderConsignment() {
           ? `<br>❓ ${sheetOnlyCount} sheet item${sheetOnlyCount > 1 ? "s" : ""} not in your inventory yet (marked below). Add them to inventory with the same name to move them.` : ""}</div>`;
   $("consLinkHelp").innerHTML = loc ? `Connect <b>${esc(loc.name)}</b>'s Google Sheet. Paste the Apps Script web app URL and the key from the setup file. The key is saved on the server and never shown again.` : "";
   $("consLinkLabel").textContent = loc ? `Web app URL — ${loc.name}` : "Web app URL";
+  const isLinked = !!(loc && loc.linked);
+  $("consLinkState").style.display = isLinked ? "" : "none";
+  $("consLinkState").textContent = isLinked ? `✓ Connected to the ${loc.name} sheet. This is saved on the server, so it works on every phone and browser — nothing to enter again.` : "";
+  $("consLinkForm").style.display = isLinked ? "none" : "";
+  $("consLinkClear").style.display = isLinked ? "" : "none";
+  if (isLinked) $("consLinkHelp").style.display = "none"; else $("consLinkHelp").style.display = "";
   if (!loc) { $("consLocBody").innerHTML = ""; }
   else if (!loc.items.length) {
     $("consLocBody").innerHTML = syncNote + `<div class="empty" style="margin-top:12px">${loc.status === "pending"
