@@ -2071,6 +2071,23 @@ $("consGo").addEventListener("click", async () => {
   } finally { $("consGo").disabled = false; }
 });
 
+$("consLinkSave").addEventListener("click", async () => {
+  const url = $("consLinkUrl").value.trim(), key = $("consLinkKey").value.trim();
+  if (!url || !key || !consLocId) return toast("Paste the URL and the key", "error");
+  $("consLinkSave").disabled = true;
+  try {
+    const r = await api("setConsignmentSource", { location_id: consLocId, url, key });
+    if (!r.ok) return toast(r.error, "error");
+    toast("Connected ✿", "success"); $("consLinkUrl").value = ""; $("consLinkKey").value = ""; loadConsignment();
+  } finally { $("consLinkSave").disabled = false; }
+});
+$("consLinkClear").addEventListener("click", async () => {
+  if (!consLocId) return;
+  const r = await api("setConsignmentSource", { location_id: consLocId, url: "", key: "" });
+  if (!r.ok) return toast(r.error, "error");
+  toast("Disconnected", "success"); loadConsignment();
+});
+
 $("consAddLoc").addEventListener("click", async () => {
   const name = $("consNewName").value.trim();
   if (!name) return toast("Shop name required", "error");
