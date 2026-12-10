@@ -919,18 +919,25 @@ function matchShopItem(name, candidates) {
 
 async function callShopSheet(loc, payload) {
   const base = loc.sheet_url, key = loc.sheet_key;
+  // Google's front end can refuse requests that carry no browser-like headers, so send some.
+  const hdrs = { "User-Agent": "Mozilla/5.0 (compatible; AmiokiInventory/1.0)", "Accept": "application/json, text/plain, */*" };
   let res;
   if (payload.action === "inventory") {
-    res = await fetch(`${base}?action=inventory&key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(10000) });
+    res = await fetch(`${base}?action=inventory&key=${encodeURIComponent(key)}`, { headers: hdrs, redirect: "follow", signal: AbortSignal.timeout(10000) });
   } else {
     res = await fetch(base, {
-      method: "POST", headers: { "Content-Type": "text/plain" },
+      method: "POST", headers: { ...hdrs, "Content-Type": "text/plain;charset=utf-8" }, redirect: "follow",
       body: JSON.stringify({ ...payload, key }), signal: AbortSignal.timeout(15000)
     });
   }
-  if (!res.ok) throw new Error(`The sheet answered HTTP ${res.status}`);
+  const text = await res.text();
+  if (!res.ok) {
+    // Show what Google actually said (page title / first words) so the cause is visible.
+    const title = (text.match(/<title>([^<]*)<\/title>/i) || [])[1] || text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(`The sheet answered HTTP ${res.status}${title ? " — " + title.slice(0, 140) : ""} (after ${res.redirected ? "a redirect to " + new URL(res.url).host : "no redirect"})`);
+  }
   let data;
-  try { data = await res.json(); } catch { throw new Error("The sheet's script did not answer with data. Check the web app URL and that access is set to Anyone."); }
+  try { data = JSON.parse(text); } catch { throw new Error("The sheet's script did not answer with data (it sent " + (text.slice(0, 80).replace(/\s+/g, " ") || "nothing") + "). Check the web app URL and that access is set to Anyone."); }
   if (!data.ok) throw new Error(data.error || "The sheet refused the request");
   return data;
 }
